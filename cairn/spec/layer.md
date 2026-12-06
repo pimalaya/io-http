@@ -6,11 +6,11 @@ status: current
 
 # Exchange requests and the layer
 
-How the API crates ask HTTP of their host: the requests of the `Http` vocabulary (`HttpSend` and the streaming requests), and `HttpLayer`, which answers them over io-free's network requests with one connection per origin.
+How the API crates ask HTTP of their host: the requests of the `Http` vocabulary (`HttpSend`, the streaming requests and `HttpRedirectDecide`), and `HttpLayer`, which answers them over io-free's network requests with one connection per origin.
 
 ### Requirement: An exchange is one request
 
-`HttpSend` SHALL ask a request, the `NetProfile` its connection opens with and the bound of the response body (`HttpSendParams`), and its reply SHALL be an owned `Result<HttpResponse, HttpSendError>`. A coroutine needing HTTP SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with the layer or with an HTTP stack of its own. A host SHALL be able to fail it with a network error (`NetFallible`), its own error kept as the source; a layer SHALL pass it down as it is (`Forward`).
+`HttpSend` SHALL ask a request, the `NetProfile` its connection opens with and the bound of the response body (`HttpSendParams`), and its reply SHALL be an owned `Result<HttpResponse, HttpSendError>`. A coroutine needing HTTP SHALL bound its vocabulary by `Yields<HttpSend>`, plus `Yields<HttpRedirectDecide>` when a redirect belongs to its protocol, so that a host answers it with the layer or with an HTTP stack of its own. A host SHALL be able to fail it with a network error (`NetFallible`), its own error kept as the source; a layer SHALL pass it down as it is (`Forward`).
 
 #### Scenario: A platform HTTP stack
 - GIVEN a host answering `HttpSend` with its own stack
@@ -24,7 +24,7 @@ How the API crates ask HTTP of their host: the requests of the `Http` vocabulary
 
 ### Requirement: A redirect is never followed
 
-The layer SHALL answer a 3xx response as any other, opening no connection for its target: the caller decides, with `HttpRedirect`.
+The layer SHALL answer a 3xx response as any other, opening no connection for its target. A host SHALL hand a 3xx back to the coroutine unchanged and never follow it itself; it SHALL answer `HttpRedirectDecide` to decide one a coroutine may follow.
 
 #### Scenario: A 302 to another host
 - GIVEN a server answering `302` with `Location: http://other.example/`
@@ -131,3 +131,45 @@ An exchange failing on its connection SHALL close it. When the host interrupted 
 - GIVEN an application vocabulary holding only the network group, answered by `NetHost`, and a loopback server keeping its first connection for two requests then closing it
 - WHEN three runs of the layer each send a request
 - THEN the first two share one connection and the third opens another
+
+### Requirement: The host stamps the profile
+
+A coroutine of the API crates SHALL ask its exchanges with the default `NetProfile`, and a host serving several backends SHALL set the profile of the backend whose coroutine it runs on each request before answering it. `HttpYield::set_profile` SHALL set the profile of `Send` and `StreamOpen` and leave the other requests as they are.
+
+#### Scenario: Every request of the vocabulary
+- GIVEN one request of each kind of `Http`
+- WHEN the host sets profile 3 on each
+- THEN the exchange and the stream opening carry profile 3, the other requests are unchanged
+
+### Requirement: A redirect is followed only as the host decides
+
+`HttpRedirectDecide` SHALL ask the host about a redirect a coroutine may follow (`HttpRedirectDecideParams`: status, method, the URL redirected and its target, whether the target keeps the origin, and the coroutine's proposal), its reply an `HttpRedirectDecision` (`Stop`, `FollowWithoutAuth`, `FollowWithAuth`). It SHALL belong to the `Http` vocabulary, and `HttpLayer::answer` SHALL reply the proposal, so that a host leaving it to the layer sees no change and a host matching it first decides. `http_redirect_follow` SHALL ask it only for a `GET` or a `HEAD` answered with a 301, 302, 303, 307 or 308 whose location resolves; a request of another method SHALL never ask and never follow, so that a request with a body is never sent again elsewhere. On a decision to follow, the next exchange SHALL be the one sent, to the target, its method, body, profile and body bound kept, its `Host` regenerated from the target, and its `Authorization` and `Cookie` kept only on `FollowWithAuth`; `Stop` SHALL leave the response as the answer. The coroutine SHALL keep its own bound on the redirects it follows whatever the host decides. The `Debug` of the params SHALL show both URLs redacted.
+
+#### Scenario: The layer replies the proposal
+- GIVEN a coroutine proposing `FollowWithAuth` for a same-origin 301, its host leaving the request to the layer
+- WHEN the coroutine follows the redirect
+- THEN the next request goes on the connection of the origin with its `Authorization`
+
+#### Scenario: A host deciding without the credentials
+- GIVEN a GET carrying `Authorization`, `Cookie` and `Accept`, redirected to another origin, its host deciding `FollowWithoutAuth`
+- WHEN the coroutine follows
+- THEN the next request carries `Accept`, neither `Authorization` nor `Cookie`
+
+#### Scenario: A host stopping
+- GIVEN a coroutine proposing `FollowWithAuth`, its host deciding `Stop`
+- WHEN the coroutine asks
+- THEN it follows nothing
+
+#### Scenario: A POST redirected
+- GIVEN a POST answered with a 301, 302, 303, 307 or 308
+- WHEN the coroutine looks at the response
+- THEN the host is never asked and nothing is followed
+
+### Requirement: A failure of the exchange is found in any error chain
+
+`coroutine::http_send_error` SHALL give the `HttpSendError` found in an error or its source chain, an `HttpClientError` met on the way answering with its own `http_send_error` (its `Send`, or the chain of its `Transport`), and SHALL give `None` for a refused request (`is_refused`) and for a chain holding no exchange error. The errors of the API crates SHALL call it, handing it the inner error of a transparent variant.
+
+#### Scenario: Behind a transport box
+- GIVEN an API error holding an `HttpClientError::Transport` boxing a `Net(Eof)`
+- WHEN the walk runs on it
+- THEN it gives the `Net` error, while a refused `UrlMissingHost` in the same place gives `None`

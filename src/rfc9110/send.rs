@@ -86,14 +86,17 @@ impl HttpRedirect {
         }
 
         let url = request_url.join(response.header(HTTP_LOCATION)?).ok()?;
-        let same_scheme = request_url.scheme() == url.scheme();
-        let same_host = request_url.host() == url.host() && request_url.port() == url.port();
 
         Some(Self {
-            same_origin: same_scheme && same_host,
+            same_origin: http_same_origin(request_url, &url),
             url,
         })
     }
+}
+
+/// Whether `a` and `b` share their scheme, host and port.
+pub(crate) fn http_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host() == b.host() && a.port() == b.port()
 }
 
 impl fmt::Debug for HttpRedirect {

@@ -31,7 +31,7 @@
 //! Around the wire protocols, [`rfc6750`] and [`rfc7617`] provide the
 //! bearer and basic authorization header helpers, with secrets
 //! redacted from debug output; [`rfc8615`] probes a well-known URI and
-//! surfaces the redirect target; [`rfc3986`] builds a URL from path
+//! tells where it was redirected; [`rfc3986`] builds a URL from path
 //! segments, each encoded on its own and dot segments refused.
 //!
 //! ## Two levels of requests
@@ -47,13 +47,17 @@
 //! coming back, and the requests streaming a body piece by piece. An
 //! application answers them with the [`layer`], which keeps one
 //! connection per origin over the network requests, or with an HTTP
-//! stack of its own. A redirect is a response like any other: nothing in
-//! the crate follows it.
+//! stack of its own. A redirect is a response like any other: neither
+//! the layer nor the exchanges follow it, and a coroutine for which a
+//! redirect belongs to the protocol (the well-known probe of [`rfc8615`]
+//! among them) asks its host first, with [`HttpRedirectDecide`].
 //!
 //! [`sse`] parses W3C Server-Sent Events frames (a WHATWG HTML Living
 //! Standard, not an RFC, hence its own name), fed with the pieces of a
-//! streamed body. The optional [`client`] module (`std` feature) is the
-//! blocking client: the layer over pimalaya-stream's network host.
+//! streamed body. The [`client`] module holds the `HttpClient` trait pair
+//! an application implements on its own host (`client` feature, no std),
+//! and the blocking client of the `std` feature: the layer over
+//! pimalaya-stream's network host.
 //!
 //! ## Conventions
 //!
@@ -66,13 +70,14 @@
 //! and data dumps at trace level.
 //!
 //! [`HttpSend`]: coroutine::HttpSend
+//! [`HttpRedirectDecide`]: coroutine::HttpRedirectDecide
 
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

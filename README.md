@@ -5,7 +5,7 @@ HTTP client library for Rust
 This library is composed of 3 feature-gated layers:
 
 - Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std-compatible `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere (`client` feature, enabled by default)
-- Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own (`client` feature)
+- Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own, and the `HttpClient` trait pair such a host implements (`client` feature)
 - High-level **std client**: the layer over a blocking network host, opening TCP and TLS connections for you; the application picks the TLS provider on pimalaya-stream (`std` feature, enabled by default)
 
 ## Table of contents
@@ -23,7 +23,7 @@ This library is composed of 3 feature-gated layers:
 ## Features
 
 - **I/O-free coroutines**: no_std `async fn`s on io-free, driven by any blocking or async host.
-- **One connection per origin**: kept alive while the server allows it, checked before reuse, redirects returned to the caller.
+- **One connection per origin**: kept alive while the server allows it, checked before reuse, redirects returned to the caller; a coroutine for which a redirect belongs to the protocol asks its host before following it.
 - **HTTP/1.0 and HTTP/1.1**: requests and responses with fixed-length, chunked and read-to-EOF bodies.
 - **Bounded responses**: heads, bodies, chunks, event stream lines and events capped by configurable limits.
 - **Streaming**: bodies and server-sent events consumed piece by piece as they arrive, never held whole.

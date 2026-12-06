@@ -2,21 +2,43 @@
 //!
 //! [RFC 3986 §3.3]: https://www.rfc-editor.org/rfc/rfc3986#section-3.3
 
+use core::fmt;
+
 use alloc::string::{String, ToString};
 
 use thiserror::Error;
 use url::{ParseError, Url};
 
+use crate::rfc3986::redact::HttpUrlLog;
+
 /// Failure causes when building a URL from path segments.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+///
+/// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show an
+/// invalid base URL as [`HttpUrlLog`] does: the base may hold a password.
+#[derive(Clone, Eq, PartialEq, Error)]
 pub enum HttpUrlBuildError {
     /// The base URL does not parse, or cannot hold a path.
-    #[error("HTTP build URL failed: invalid base URL `{1}`")]
+    #[error("HTTP build URL failed: invalid base URL `{}`", HttpUrlLog(.1))]
     InvalidBaseUrl(#[source] ParseError, String),
     /// A segment is empty, a dot segment, or holds a tab or a line
     /// break.
     #[error("HTTP build URL failed: invalid path segment {0:?}")]
     InvalidSegment(String),
+}
+
+impl fmt::Debug for HttpUrlBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBaseUrl(err, base) => f
+                .debug_tuple("InvalidBaseUrl")
+                .field(err)
+                .field(&HttpUrlLog(base))
+                .finish(),
+            Self::InvalidSegment(segment) => {
+                f.debug_tuple("InvalidSegment").field(segment).finish()
+            }
+        }
+    }
 }
 
 /// Builds a URL from a base and the path segments to append to it.
@@ -127,5 +149,20 @@ mod tests {
             let err = http_url_build(base, ["lists"]).unwrap_err();
             assert!(matches!(err, HttpUrlBuildError::InvalidBaseUrl(_, b) if b == base));
         }
+    }
+
+    /// A base URL that does not parse may still hold a password: its error
+    /// prints it redacted.
+    #[test]
+    fn invalid_base_url_error_hides_its_password() {
+        let base = "https://alice:hunter2@exa mple.com/";
+        let err = http_url_build(base, ["lists"]).unwrap_err();
+
+        let display = alloc::format!("{err}");
+        let debug = alloc::format!("{err:?}");
+
+        assert!(!display.contains("hunter2"), "{display}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(matches!(err, HttpUrlBuildError::InvalidBaseUrl(_, b) if b == base));
     }
 }

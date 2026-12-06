@@ -51,12 +51,17 @@ The `Debug` of a request and of a response SHALL redact the URL's userinfo and q
 
 ### Requirement: A well-known probe tells its redirect
 
-`http_well_known_request` SHALL build a GET on `/.well-known/{service}` keeping the base's scheme, host and port, and `http_well_known` SHALL send it with `HttpSend` and give the response with the redirect target and its origin, when the response is a redirect.
+`http_well_known_request` SHALL build a GET on `/.well-known/{service}` keeping the base's scheme, host and port, and `http_well_known` SHALL send it with `HttpSend` and give the last response with the target of the last redirect and whether it keeps the probe's origin, when the probe was redirected. A redirect SHALL ask `HttpRedirectDecide` proposing `Stop`, so that through the layer the 3xx is the response; a host deciding to follow SHALL make the probe follow, `HTTP_WELL_KNOWN_MAX_REDIRECTS` (5) times at most, the next redirect then coming back unasked.
 
 #### Scenario: A redirect to the service
 - GIVEN a probe answered `301` with `Location: /caldav`
 - WHEN it completes
 - THEN its redirect URL ends in `/caldav`, same origin
+
+#### Scenario: A host following every redirect
+- GIVEN a server redirecting every request, and a host deciding `FollowWithAuth` each time
+- WHEN the probe runs
+- THEN the host is asked five times, and the sixth 301 comes back as the response
 
 ### Requirement: A URL is shown redacted for a log line
 
@@ -71,3 +76,12 @@ The `Debug` of a request and of a response SHALL redact the URL's userinfo and q
 - GIVEN `/x?token=s3cr3t#frag`, `//alice:hunter2@example.com/x` and `x?token=s3cr3t`
 - WHEN each is printed through `HttpUrlLog`
 - THEN the first shows `/x?token=[REDACTED]`, the other two `[REDACTED]`
+
+### Requirement: An invalid base URL is shown redacted
+
+The `Display` and `Debug` of `HttpUrlBuildError::InvalidBaseUrl` and `HttpWellKnownError::InvalidBaseUrl` SHALL show the base URL as `HttpUrlLog` shows it, the field keeping it whole.
+
+#### Scenario: A typo beside a password
+- GIVEN the base `https://alice:hunter2@exa mple.com/`
+- WHEN building a URL or a well-known request from it fails
+- THEN neither the message nor the `Debug` holds `hunter2`

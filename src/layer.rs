@@ -14,8 +14,10 @@
 //! `http`, TLS offering [`HttpLayer::alpn`] for `https`. Each exchange
 //! speaks HTTP/1.1 ([`http11_send`]), its body moved out of the host's
 //! read buffer as it is read. A redirect comes back as its 3xx response,
-//! never followed.
+//! never followed, and a redirect a coroutine asks to decide
+//! ([`HttpRedirectDecide`]) gets what the coroutine proposed.
 //!
+//! [`HttpRedirectDecide`]: crate::coroutine::HttpRedirectDecide
 //! [`http11_send`]: crate::rfc9112::send::http11_send
 //!
 //! [`http_layer`] runs a coroutine over [`Http`] inside a coroutine over
@@ -192,6 +194,10 @@ where
 
 impl HttpLayer {
     /// Answers one request of the [`Http`] vocabulary over `io`.
+    ///
+    /// A redirect to decide ([`HttpYield::RedirectDecide`]) gets what its
+    /// coroutine proposed: a host deciding redirects itself matches it
+    /// before handing the other requests here.
     pub async fn answer<V: NetIo>(&mut self, io: Io<V>, request: HttpYield) -> HttpOutput<'static> {
         match request {
             HttpYield::Send(params) => HttpOutput::Send(self.send(io, params).await),
@@ -204,6 +210,7 @@ impl HttpLayer {
             HttpYield::StreamClose(stream) => {
                 HttpOutput::StreamClose(self.stream_close(io, stream).await)
             }
+            HttpYield::RedirectDecide(params) => HttpOutput::RedirectDecide(params.proposed),
         }
     }
 
@@ -624,8 +631,12 @@ mod tests {
     use io_free::net::{Net, NetOutput, NetYield};
 
     use crate::{
-        coroutine::{http_send, http_stream_close, http_stream_open, http_stream_read},
+        coroutine::{
+            HttpRedirectDecideParams, HttpRedirectDecision, http_redirect_decide,
+            http_redirect_follow, http_send, http_stream_close, http_stream_open, http_stream_read,
+        },
         layer::*,
+        rfc9110::status::HttpStatusCode,
         script::{HANDLE, Step, script},
     };
 
@@ -1306,5 +1317,73 @@ mod tests {
         assert!(matches!(sent[2], Err(HttpSendError::Connect(_))));
         assert!(matches!(sent[3], Err(HttpSendError::Net(_))));
         assert!(matches!(sent[4], Err(HttpSendError::Send(_))));
+    }
+
+    /// A redirect to decide gets what its coroutine proposed, no network
+    /// request asked.
+    #[test]
+    fn redirect_decide_answered_with_the_proposal() {
+        let decisions = [
+            HttpRedirectDecision::Stop,
+            HttpRedirectDecision::FollowWithoutAuth,
+            HttpRedirectDecision::FollowWithAuth,
+        ];
+
+        let inner = pin!(async {
+            let mut decided = Vec::new();
+
+            for proposed in decisions {
+                let params = HttpRedirectDecideParams {
+                    status: HttpStatusCode(302),
+                    method: "GET".into(),
+                    from: Url::parse("http://example.com/").unwrap(),
+                    to: Url::parse("http://other.example/").unwrap(),
+                    same_origin: false,
+                    proposed,
+                };
+
+                decided.push(http_redirect_decide(HTTP, params).await);
+            }
+
+            decided
+        });
+
+        let mut layer = HttpLayer::default();
+        let decided = script(http_layer(NET, inner, &mut layer), &[]).output;
+        assert_eq!(decided, decisions);
+    }
+
+    /// A coroutine proposing to follow a redirect, its host leaving the
+    /// decision to the layer, follows it with its credentials on the
+    /// connection of its origin.
+    #[test]
+    fn redirect_followed_as_proposed_through_the_layer() {
+        let moved = b"HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n";
+        let steps = [
+            tcp("example.com"),
+            Step::AnyWrite,
+            Step::Read(moved),
+            alive(),
+            Step::AnyWrite,
+            Step::Read(OK),
+        ];
+
+        let inner = pin!(async {
+            let mut sent = params("http://example.com/a");
+            sent.request = sent.request.header("Authorization", "Bearer s3cr3t");
+
+            let response = http_send(HTTP, sent.clone()).await.unwrap();
+            let follow = |_: &_| HttpRedirectDecision::FollowWithAuth;
+            let next = http_redirect_follow(HTTP, &sent, &response, follow).await;
+            http_send(HTTP, next.expect("the layer replied the proposal")).await
+        });
+
+        let mut layer = HttpLayer::default();
+        let run = script(http_layer(NET, inner, &mut layer), &steps);
+        let written = String::from_utf8(run.written).unwrap();
+
+        assert_eq!(body(&run.output), b"ok");
+        let (_, next) = written.split_once("GET /b ").unwrap();
+        assert!(next.contains("Authorization: Bearer s3cr3t"), "{next}");
     }
 }

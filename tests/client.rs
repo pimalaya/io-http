@@ -10,13 +10,17 @@ use std::{
     time::Duration,
 };
 
-use io_free::net::NetError;
+use io_free::net::{NetError, NetProfile};
 use io_http::{
     client::{HttpClient, HttpClientError, HttpClientStd},
-    coroutine::HttpSendError,
+    coroutine::{HttpSendError, HttpSendParams},
     rfc9110::request::HttpRequest,
 };
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use pimalaya_stream::{
+    net::NetHost,
+    proxy::{Proxy, ProxyAuth},
+    tls::Tls,
+};
 use url::Url;
 
 /// Reads up to the end of a request head, `None` once the client closed.
@@ -164,7 +168,8 @@ fn send_http10_opens_and_closes_its_own_connection() {
         (request, read_head(&mut stream))
     });
 
-    let response = client().send_http10(HttpRequest::get(url)).unwrap();
+    let params = HttpSendParams::new(HttpRequest::get(url));
+    let response = client().send_http10(params).unwrap();
     let (request, after) = server.join().unwrap();
 
     assert_eq!(response.body, b"ok");
@@ -244,4 +249,87 @@ fn refused_and_lost_connections_differ() {
         ),
         "{refused:?}"
     );
+}
+
+/// HTTP/1.0 connects with the profile of its params: one the host does
+/// not hold fails the connect, nothing sent.
+#[test]
+fn send_http10_connects_with_the_profile_of_its_params() {
+    let (listener, url) = listen();
+    drop(listener);
+
+    let mut params = HttpSendParams::new(HttpRequest::get(url));
+    params.profile = NetProfile(1);
+
+    match client().send_http10(params) {
+        Err(HttpClientError::Send(HttpSendError::Connect(NetError::Failed(err)))) => {
+            assert!(err.to_string().contains("profile"), "{err}");
+        }
+        other => panic!("expected the unknown profile to fail, got {other:?}"),
+    }
+}
+
+/// Closing the connections makes the next request open a fresh one, the
+/// server keeping the first alive. Both sides wait 2 s at most, so that a
+/// reused connection fails the test rather than hanging it.
+#[test]
+fn close_connections_opens_a_fresh_connection_next() {
+    let (listener, url) = listen();
+
+    let server = thread::spawn(move || {
+        let mut heads = Vec::new();
+
+        for body in ["one", "two"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            read_head(&mut stream).unwrap();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}");
+            stream.write_all(response.as_bytes()).unwrap();
+            heads.push(read_head(&mut stream));
+        }
+
+        heads
+    });
+
+    let mut client = client();
+    client.read_timeout = Some(Duration::from_secs(2));
+    let one = client.send(HttpRequest::get(url.clone())).unwrap();
+    client.close_connections();
+    let two = client.send(HttpRequest::get(url)).unwrap();
+    client.close_connections();
+
+    assert_eq!(one.body, b"one");
+    assert_eq!(two.body, b"two");
+    assert_eq!(
+        server.join().unwrap(),
+        [None, None],
+        "a connection stayed open"
+    );
+}
+
+/// The client offers `http/1.1` through ALPN as the layer does, and its
+/// `Debug` shows neither its host's proxy nor its credentials.
+#[test]
+fn std_client_offers_http11_and_debug_hides_its_host() {
+    let auth = ProxyAuth {
+        user: "alice".into(),
+        pass: "hunter2".to_string().into(),
+    };
+
+    let proxy = Proxy::Socks5 {
+        host: "proxy.example".into(),
+        port: 1080,
+        auth: Some(auth),
+    };
+
+    let mut client = HttpClientStd::new(NetHost::new(Tls::default(), proxy));
+    assert_eq!(client.layer().alpn, ["http/1.1"]);
+    assert_eq!(HttpClientStd::default_alpn(), ["http/1.1"]);
+
+    let debug = format!("{client:?}");
+    assert!(!debug.contains("alice"), "{debug}");
+    assert!(!debug.contains("proxy.example"), "{debug}");
+    assert!(debug.contains("read_timeout"), "{debug}");
 }
