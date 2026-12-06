@@ -7,6 +7,8 @@
 //! [RFC 9112]: https://www.rfc-editor.org/rfc/rfc9112
 
 #[cfg(feature = "client")]
+pub(crate) mod body;
+#[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod chunk;
 #[cfg(feature = "client")]

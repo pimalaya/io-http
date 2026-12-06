@@ -13,23 +13,21 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-io-http follows the standard three-layer split, plus a vendored switch compiling the TLS dependencies from source:
+io-http follows the standard three-layer split. It picks no TLS provider: an application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and the dev-dependencies enable `rustls-ring` for the tests and examples.
 
 ```sh
-cargo build --no-default-features                        # coroutines only, no std leak
-cargo build --no-default-features --features client      # light client, no TLS deps
-cargo build                                              # full client (rustls-ring by default)
-cargo build --no-default-features --features rustls-aws  # full client, aws-lc-rs crypto
-cargo build --no-default-features --features native-tls  # full client, platform TLS
-cargo build --features vendored                          # vendored TLS dependencies
+cargo build --no-default-features                    # vocabulary only, no std leak
+cargo build --no-default-features --features client  # coroutines and the layer, no_std
+cargo build                                          # std client on pimalaya-stream
 ```
 
 ## Examples
 
-Two examples pump the coroutines themselves and need no cargo feature; the last one uses the full client and requires the default TLS feature:
+Three examples pump the coroutines themselves, the last one answering the layer with tokio sockets; `std_http11` uses the std client:
 
 ```sh
 URL=http://example.com/ cargo run --example std_http10
 URL=https://example.com/ cargo run --example tokio_http11
+URL=https://example.com/ cargo run --example tokio_client
 URL=https://example.com/ cargo run --example std_http11
 ```

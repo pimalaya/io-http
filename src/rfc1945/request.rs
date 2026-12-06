@@ -19,6 +19,15 @@ impl HttpRequest {
     /// on a method, a header name or a header value that would add a
     /// line to the message.
     pub fn to_http_10_vec(&self) -> Result<Vec<u8>, HttpRequestError> {
+        let mut bytes = self.to_http_10_head()?;
+        bytes.reserve_exact(self.body.len());
+        bytes.extend(&self.body);
+        Ok(bytes)
+    }
+
+    /// Serialises the head of this request as an HTTP/1.0 message, up to
+    /// the empty line the body follows, as [`Self::to_http_10_vec`] does.
+    pub(crate) fn to_http_10_head(&self) -> Result<Vec<u8>, HttpRequestError> {
         self.validate()?;
 
         let mut bytes = Vec::new();
@@ -52,7 +61,6 @@ impl HttpRequest {
         bytes.extend(b": ");
         bytes.extend(body_len.as_bytes());
         bytes.extend(CRLF_CRLF);
-        bytes.extend(&self.body);
 
         Ok(bytes)
     }

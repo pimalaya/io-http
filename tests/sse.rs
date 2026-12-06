@@ -1,92 +1,74 @@
 //! Tests for the W3C Server-Sent Events client.
 //!
-//! Drives [`HttpClientStd::send_streaming`] against a mock
-//! `Read + Write` stream that replays a pre-crafted response.
+//! Drives [`HttpClientStd::send_streaming`] against a loopback server
+//! that replays a pre-crafted response, then closes the connection.
 
 #![cfg(feature = "std")]
 
 use std::{
-    io::{self, Read, Write},
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     str::from_utf8,
-    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
 };
 
 use io_http::{
     client::{HttpClientError, HttpClientStd, SseStream},
+    coroutine::HttpSendError,
     rfc9110::request::HttpRequest,
     rfc9112::send::Http11SendError,
     sse::frame::{SSE_DEFAULT_MAX_LINE_LEN, SseFrameParserError},
 };
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use url::Url;
 
-#[derive(Clone)]
-struct MockStream {
-    inner: Arc<Mutex<MockInner>>,
+/// A server answering one connection with `response`, giving back the
+/// request it read.
+fn serve(response: &[u8]) -> (Url, JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/sse", listener.local_addr().unwrap())).unwrap();
+    let response = response.to_vec();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_head(&mut stream);
+        stream.write_all(&response).unwrap();
+        request
+    });
+
+    (url, server)
 }
 
-struct MockInner {
-    read_buf: Vec<u8>,
-    read_pos: usize,
-    written: Vec<u8>,
-}
+/// Reads up to the end of a request head.
+fn read_head(stream: &mut TcpStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    let mut byte = [0];
 
-impl MockStream {
-    fn new(response: &[u8]) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MockInner {
-                read_buf: response.to_vec(),
-                read_pos: 0,
-                written: Vec::new(),
-            })),
-        }
+    while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+        request.push(byte[0]);
     }
 
-    fn written(&self) -> Vec<u8> {
-        self.inner.lock().unwrap().written.clone()
-    }
+    request
 }
 
-impl Read for MockStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut inner = self.inner.lock().unwrap();
-        let available = inner.read_buf.len() - inner.read_pos;
-        if available == 0 {
-            return Ok(0);
-        }
-        let n = buf.len().min(available);
-        buf[..n].copy_from_slice(&inner.read_buf[inner.read_pos..inner.read_pos + n]);
-        inner.read_pos += n;
-        Ok(n)
-    }
+fn client() -> HttpClientStd {
+    HttpClientStd::new(NetHost::new(Tls::default(), Proxy::None))
 }
 
-impl Write for MockStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.lock().unwrap().written.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn request(url: Url) -> HttpRequest {
+    HttpRequest::get(url).header("Accept", "text/event-stream")
 }
 
-fn request() -> HttpRequest {
-    HttpRequest::get(Url::parse("http://example.com/sse").unwrap())
-        .header("Accept", "text/event-stream")
-}
-
-fn open(response: &[u8]) -> (MockStream, Result<SseStream, HttpClientError>) {
-    let stream = MockStream::new(response);
-    let client = HttpClientStd::new(stream.clone());
-    let result = client.send_streaming(request());
-    (stream, result)
+fn open(response: &[u8]) -> (JoinHandle<Vec<u8>>, Result<SseStream, HttpClientError>) {
+    let (url, server) = serve(response);
+    let result = client().send_streaming(request(url));
+    (server, result)
 }
 
 #[test]
 fn writes_request_and_parses_headers() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let (mock, sse) = open(response);
+    let (server, sse) = open(response);
     let sse = sse.expect("send_streaming");
 
     assert_eq!(*sse.response().status, 200);
@@ -96,7 +78,7 @@ fn writes_request_and_parses_headers() {
     );
     assert!(sse.keep_alive());
 
-    let written = mock.written();
+    let written = server.join().unwrap();
     let written = from_utf8(&written).unwrap();
     assert!(written.starts_with("GET /sse HTTP/1.1\r\n"));
     assert!(written.contains("Accept: text/event-stream"));
@@ -105,7 +87,7 @@ fn writes_request_and_parses_headers() {
 #[test]
 fn skips_interim_response() {
     let response = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nB\r\ndata: one\n\n\r\n0\r\n\r\n";
-    let (_mock, sse) = open(response);
+    let (_server, sse) = open(response);
     let mut sse = sse.expect("send_streaming");
 
     assert_eq!(*sse.response().status, 200);
@@ -114,23 +96,38 @@ fn skips_interim_response() {
 
 #[test]
 fn rejects_invalid_request_before_writing() {
-    let stream = MockStream::new(b"");
-    let client = HttpClientStd::new(stream.clone());
-    let request = request().header("X-A", "1\r\nX-Injected: 2");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/sse", listener.local_addr().unwrap())).unwrap();
+    let request = request(url).header("X-A", "1\r\nX-Injected: 2");
 
-    match client.send_streaming(request) {
-        Err(HttpClientError::Http11Send(Http11SendError::InvalidRequest(_))) => {}
+    match client().send_streaming(request) {
+        Err(HttpClientError::Send(HttpSendError::Send(Http11SendError::InvalidRequest(_)))) => {}
         Err(err) => panic!("unexpected error: {err:?}"),
         Ok(_) => panic!("expected InvalidRequest"),
     }
 
-    assert!(stream.written().is_empty());
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "the client connected");
 }
 
 #[test]
 fn rejects_non_chunked_response() {
     let response =
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n";
+    let (_mock, sse) = open(response);
+
+    match sse {
+        Err(HttpClientError::StreamingNotChunked(code)) => assert_eq!(code, 200),
+        Err(err) => panic!("unexpected error: {err:?}"),
+        Ok(_) => panic!("expected StreamingNotChunked"),
+    }
+}
+
+/// The layer streams a `gzip, chunked` body, still compressed: the
+/// event parser cannot read it.
+#[test]
+fn rejects_compressed_chunked_response() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
     let (_mock, sse) = open(response);
 
     match sse {

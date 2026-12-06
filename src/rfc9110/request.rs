@@ -12,7 +12,10 @@ use alloc::{
 use thiserror::Error;
 use url::Url;
 
-use crate::rfc9110::headers::{HTTP_TRANSFER_ENCODING, HttpHeadersDebug};
+use crate::{
+    rfc3986::redact::UrlDebug,
+    rfc9110::headers::{HTTP_TRANSFER_ENCODING, HttpHeadersDebug},
+};
 
 /// Failure causes when serialising an [`HttpRequest`].
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -108,43 +111,6 @@ impl fmt::Debug for HttpRequest {
             .field("headers", &HttpHeadersDebug(&self.headers))
             .field("body", &format_args!("[{} bytes]", self.body.len()))
             .finish()
-    }
-}
-
-/// Debug view of a URL: no userinfo, no query value, no fragment.
-struct UrlDebug<'a>(&'a Url);
-
-impl fmt::Debug for UrlDebug<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let url = self.0;
-
-        write!(f, "\"{}://", url.scheme())?;
-
-        if !url.username().is_empty() || url.password().is_some() {
-            f.write_str("[REDACTED]@")?;
-        }
-
-        f.write_str(url.host_str().unwrap_or_default())?;
-
-        if let Some(port) = url.port() {
-            write!(f, ":{port}")?;
-        }
-
-        f.write_str(url.path())?;
-
-        let pairs = url.query().into_iter().flat_map(|query| query.split('&'));
-
-        for (n, pair) in pairs.enumerate() {
-            f.write_str(if n == 0 { "?" } else { "&" })?;
-
-            // NOTE: a pair without `=` may be a bare secret
-            match pair.split_once('=') {
-                Some((name, _)) => write!(f, "{name}=[REDACTED]")?,
-                None => f.write_str("[REDACTED]")?,
-            }
-        }
-
-        f.write_str("\"")
     }
 }
 

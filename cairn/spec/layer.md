@@ -1,0 +1,133 @@
+---
+cairn: spec
+capability: layer
+status: current
+---
+
+# Exchange requests and the layer
+
+How the API crates ask HTTP of their host: the requests of the `Http` vocabulary (`HttpSend` and the streaming requests), and `HttpLayer`, which answers them over io-free's network requests with one connection per origin.
+
+### Requirement: An exchange is one request
+
+`HttpSend` SHALL ask a request, the `NetProfile` its connection opens with and the bound of the response body (`HttpSendParams`), and its reply SHALL be an owned `Result<HttpResponse, HttpSendError>`. A coroutine needing HTTP SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with the layer or with an HTTP stack of its own. A host SHALL be able to fail it with a network error (`NetFallible`), its own error kept as the source; a layer SHALL pass it down as it is (`Forward`).
+
+#### Scenario: A platform HTTP stack
+- GIVEN a host answering `HttpSend` with its own stack
+- WHEN a coroutine sends a request
+- THEN the coroutine receives the host's response, and no network request is asked
+
+#### Scenario: A host failure
+- GIVEN a host failing `HttpSend` with an error of its own
+- WHEN the coroutine reads the reply
+- THEN it gets `HttpSendError::Net`, whose source downcasts to the host's error
+
+### Requirement: A redirect is never followed
+
+The layer SHALL answer a 3xx response as any other, opening no connection for its target: the caller decides, with `HttpRedirect`.
+
+#### Scenario: A 302 to another host
+- GIVEN a server answering `302` with `Location: http://other.example/`
+- WHEN a coroutine sends through the layer
+- THEN it receives the 302, and no connection to `other.example` is opened
+
+### Requirement: One connection per origin, reused while alive
+
+The layer SHALL keep at most one idle connection per origin (scheme, host, port, profile), and SHALL send a request on its origin's idle connection when one is alive. Before reusing one, it SHALL check it: a connection holding unread bytes, at the end of its stream, or, when `HttpLayer::probe` is on (the default), bringing a byte or the end of the stream to a read asking `HTTP_LAYER_PROBE_TIMEOUT` SHALL be closed and a new one opened, so that no byte left past a response answers the next exchange; that read timing out SHALL find it alive. The timeout SHALL be zero, io-free's read of only what is already there, so that a reuse costs no timer tick. A host whose reads cannot time out SHALL be able to turn the read off, relying on the retry below. A response refusing reuse (`Connection: close`, HTTP/1.0 without keep-alive, a read-to-close body) SHALL close its connection.
+
+#### Scenario: Two requests to one origin
+- GIVEN a server keeping its connection alive
+- WHEN a coroutine sends two requests to the same origin
+- THEN the host opens one connection
+
+#### Scenario: A server closing an idle connection
+- GIVEN a connection kept alive, then closed by the server
+- WHEN the next request goes to its origin
+- THEN the layer closes it and opens another before writing
+
+#### Scenario: Bytes past a response
+- GIVEN a response followed by bytes nobody asked for
+- WHEN the next request goes to its origin
+- THEN the connection holding them is closed, and the request goes on a new one
+
+#### Scenario: The check of an idle connection
+- GIVEN a connection kept alive
+- WHEN the next request goes to its origin
+- THEN the layer reads it asking a zero timeout, and reuses it once the read times out
+
+### Requirement: A request lost with a reused connection goes again
+
+A request whose reused connection was lost before any byte of its response came (its write failed, or its first read met the end of the stream or a host failure such as a reset with nothing read) SHALL be sent again once, on a new connection, when its method is idempotent (GET, HEAD, PUT, DELETE, OPTIONS, TRACE, RFC 9110 §9.2.2), the request not copied. A request lost on a new connection, a request of another method, a request lost after a byte of its response came, a timeout and an interruption SHALL never be sent again. The same SHALL hold for `HttpStreamOpen`.
+
+#### Scenario: The keep-alive race
+- GIVEN a server closing a kept-alive connection as the next GET arrives
+- WHEN the layer finds the end of the stream before any byte of the response
+- THEN it closes the connection and sends the GET on a new one
+
+#### Scenario: A POST lost
+- GIVEN the same race for a POST
+- WHEN the layer finds the end of the stream
+- THEN the POST fails with `Eof`, never sent twice
+
+### Requirement: A connection that could not open fails apart
+
+A failure before any byte of the request was written (the connect, the TLS handshake of an implicit TLS endpoint, the connect after the check of an idle connection or for a retry) SHALL fail with `HttpSendError::Connect`, apart from `Net` and `Send`, which fail an exchange under way.
+
+#### Scenario: A refused connection
+- GIVEN no server listening on the origin
+- WHEN a coroutine sends a request
+- THEN it gets `Connect`, while a server resetting the connection after reading the request gives `Net`
+
+### Requirement: A refusal is told from a failure of the exchange
+
+`HttpSendError::is_refused` SHALL be `true` for a request refused before any byte of it was sent, no connection opened for it: a URL scheme other than `http` and `https` (`UrlUnsupportedScheme`), a URL with no host (`UrlMissingHost`), a head that cannot be serialised (`Send(InvalidRequest)`), a stream the host does not hold (`UnknownStream`). It SHALL be `false` for a failure of the exchange itself: `Connect`, `Net`, and any other `Send`. Sent again as it is, a refused request is refused again.
+
+#### Scenario: Five failures through the layer
+- GIVEN requests to `ftp://example.com/`, with a header value holding a line break, to an origin refusing the connect, to one resetting the connection after the request, and to one answering a response that does not parse
+- WHEN each is sent through the layer
+- THEN the first two read as refused, the other three (`Connect`, `Net`, `Send`) do not
+
+### Requirement: A dropped exchange leaves no connection behind
+
+The layer SHALL record each connection lent to an exchange until the exchange keeps it alive, closes it or gives it to a stream. A connection still lent when the next call of the layer comes, or when `HttpLayer::close` comes, belongs to an exchange dropped mid-way (a `select!`, a timeout dropping its future) and SHALL be closed first. A handle SHALL stay recorded until its close is answered.
+
+#### Scenario: A send dropped mid-response
+- GIVEN a send whose run was dropped while it read the response
+- WHEN the next request goes through the layer
+- THEN the layer closes the dropped send's connection before opening another
+
+### Requirement: The endpoint comes from the URL
+
+The layer SHALL connect `http` URLs over TCP and `https` URLs over TLS offering `HttpLayer::alpn` (`http/1.1` by default), the host being the certificate name, the port the URL's or the scheme's default, an IPv6 host without brackets. Any other scheme SHALL fail with `UrlUnsupportedScheme`, and an invalid request with `InvalidRequest`, before any connection.
+
+#### Scenario: Several origins
+- GIVEN requests to `http://example.com/`, `https://example.com/`, `http://[::1]:8080/`, and `http://example.com/` with profile 1
+- WHEN a coroutine sends them
+- THEN the host opens four connections: TCP port 80, TLS port 443 offering `http/1.1`, TCP to `::1` port 8080, and TCP port 80 with profile 1
+
+### Requirement: A failed exchange closes its connection
+
+An exchange failing on its connection SHALL close it. When the host interrupted it, the layer SHALL ask nothing more and close it before the next exchange.
+
+#### Scenario: An interrupted read
+- GIVEN a host interrupting the read of a response
+- WHEN the coroutine gets `Net(Interrupted)` and sends again
+- THEN the layer closes the first connection, then opens a new one
+
+### Requirement: A body streams piece by piece
+
+`HttpStreamOpen` SHALL send a request and reply with the head of its response and a stream; each `HttpStreamRead` SHALL reply with the next piece of the body as it came, moved out of the host's buffer, and `None` once the body ended, its connection then kept alive or closed as for an exchange. `HttpStreamClose` SHALL end a stream early, closing its connection unless the body was read whole. `HttpSendParams::max_body_len` SHALL bound the whole streamed body. A stream unknown or ended SHALL fail with `UnknownStream`.
+
+#### Scenario: A body of 4 MiB streamed
+- GIVEN a response of 4 MiB with its length, or in one chunk, read 16 KiB at a time
+- WHEN a coroutine streams it to its end, dropping each piece
+- THEN the peak of live memory stays under 256 KiB
+
+### Requirement: An application holding only the network group
+
+`http_layer` SHALL run a coroutine over `Http`, pinned by its caller, inside a coroutine over any vocabulary holding io-free's network requests, its reads going to the host's own buffers, and `HttpLayer` SHALL outlive it so that its connections serve the next run. `HttpLayer::answer` SHALL answer one request of `Http`, for a host writing its own loop.
+
+#### Scenario: Three runs on a real host
+- GIVEN an application vocabulary holding only the network group, answered by `NetHost`, and a loopback server keeping its first connection for two requests then closing it
+- WHEN three runs of the layer each send a request
+- THEN the first two share one connection and the third opens another

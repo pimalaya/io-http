@@ -1,8 +1,10 @@
 //! HTTP/1.0 request over a plain TCP connection (blocking).
 //!
-//! Demonstrates [`Http10Send`] with the synchronous `std` runtime.
-//! HTTP/1.0 (RFC 1945) has no persistent connections by default and
-//! no chunked transfer encoding.
+//! Demonstrates [`http10_send`] with the synchronous `std` runtime: a
+//! pump answers its reads and writes with a `TcpStream`. HTTP/1.0 (RFC
+//! 1945) has no persistent connections by default and no chunked transfer
+//! encoding. A redirect comes back as its response; the loop follows it
+//! on a new connection.
 //!
 //! # Usage
 //!
@@ -14,15 +16,27 @@ use std::{
     env,
     io::{Read, Write},
     net::TcpStream,
+    pin::pin,
 };
 
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::{Handle, Net, NetOutput, NetYield},
+    pump::{Pump, PumpState},
+};
 use io_http::{
-    coroutine::*,
-    rfc1945::send::Http10Send,
-    rfc9110::{request::HttpRequest, send::HttpSendYield},
+    rfc1945::send::http10_send,
+    rfc9110::{
+        request::HttpRequest,
+        send::{HttpRedirect, HttpSendOptions},
+    },
 };
 use log::info;
 use url::Url;
+
+/// How many redirects the example follows.
+const MAX_REDIRECTS: usize = 8;
 
 fn main() {
     env_logger::init();
@@ -32,8 +46,9 @@ fn main() {
         Err(_) => "http://example.com/".parse().unwrap(),
     };
 
-    // NOTE: the outer loop follows potential redirections.
-    let response = 'outer: loop {
+    let mut redirects = 0;
+
+    let response = loop {
         info!("connect to {url}");
 
         let host = url.host_str().unwrap().to_owned();
@@ -41,30 +56,39 @@ fn main() {
         let mut stream = TcpStream::connect((host.as_str(), port)).unwrap();
 
         let request = HttpRequest::get(url.clone()).header("Host", &host);
+        let opts = HttpSendOptions::default();
+        let send = pin!(http10_send(Io::<Net>::new(), Handle(0), &request, opts));
+        let mut pump = Pump::<Net, _, _>::new(send, ReadBuffer::new(4096, 1024 * 1024));
 
-        let mut send = Http10Send::new(request);
-        let mut arg: Option<&[u8]> = None;
-        let mut buf = [0u8; 4096];
-
-        loop {
-            match send.resume(arg.take()) {
-                HttpCoroutineState::Complete(Ok(out)) => break 'outer out.response,
-                HttpCoroutineState::Complete(Err(err)) => panic!("{err}"),
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    stream.write_all(&bytes).unwrap();
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    let n = stream.read(&mut buf).unwrap();
-                    arg = Some(&buf[..n]);
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect {
-                    url: new_url, ..
-                }) => {
-                    info!("redirection requested");
-                    url = new_url;
-                    break;
-                }
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request,
+                    mut answer,
+                } => match request {
+                    NetYield::Write((_, bytes)) => {
+                        stream.write_all(&bytes).unwrap();
+                        answer.reply(NetOutput::Write(Ok(())));
+                    }
+                    NetYield::Read((handle, _)) => {
+                        let n = stream.read(answer.spare(handle).unwrap()).unwrap();
+                        answer.filled(handle, n);
+                    }
+                    _ => unreachable!("an exchange only reads and writes"),
+                },
+                PumpState::Complete(output) => break output,
             }
+        };
+
+        let response = output.unwrap().response;
+
+        match HttpRedirect::from_response(&url, &response) {
+            Some(redirect) if redirects < MAX_REDIRECTS => {
+                info!("redirected to {}", redirect.url);
+                url = redirect.url;
+                redirects += 1;
+            }
+            _ => break response,
         }
     };
 

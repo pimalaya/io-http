@@ -1,24 +1,28 @@
 #![no_main]
 
 //! Coverage-guided fuzz target for the response parsers. The oracle:
-//! whatever a server sends, the HTTP/1.0 and HTTP/1.1 send coroutines,
-//! the streaming chunk decoder and the event stream parser answer or
-//! fail, never panic, never spin on EOF, never return more than the
-//! limits they were given, and return the same thing whether the bytes
-//! come split or whole. The challenge parser never panics and never
-//! returns a nameless scheme or parameter.
+//! whatever a server sends, the HTTP/1.0 and HTTP/1.1 exchanges, the
+//! streaming chunk decoder and the event stream parser answer or fail,
+//! never panic, never spin on EOF, never return more than the limits they
+//! were given, and return the same thing whether the bytes come split or
+//! whole (the chunk decoder the same bytes, its pieces following the
+//! reads, a failing body handing over a prefix of the other). The
+//! challenge parser never panics and never returns a nameless scheme or
+//! parameter.
 
-use std::fmt::Display;
+use std::{fmt::Display, future::Future, pin::pin};
 
 use arbitrary::Arbitrary;
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer},
+    io::Io,
+    net::{Handle, Net, NetOutput, NetYield},
+    pump::{Pump, PumpState},
+};
 use io_http::{
-    coroutine::*,
-    rfc1945::send::Http10Send,
+    rfc1945::send::http10_send,
     rfc9110::{challenge::HttpChallenge, request::HttpRequest, send::*},
-    rfc9112::{
-        chunk_stream::{Http11ChunksReadStream, Http11ChunksReadStreamYield},
-        send::Http11Send,
-    },
+    rfc9112::{chunk_stream::Http11ChunksReadStream, send::http11_send},
     sse::frame::*,
 };
 use libfuzzer_sys::fuzz_target;
@@ -26,6 +30,9 @@ use url::Url;
 
 /// How many reads a coroutine may still ask for once EOF was reported.
 const MAX_READS_AFTER_EOF: usize = 2;
+
+/// The handle every exchange runs on.
+const HANDLE: Handle = Handle(0);
 
 /// An exchange as its caller sees it, the bytes left past it excluded.
 #[derive(Debug, PartialEq)]
@@ -48,38 +55,44 @@ struct Input {
 }
 
 fuzz_target!(|input: Input| {
-    let max_headers_len = usize::from(input.max_headers_len);
-    let max_body_len = usize::from(input.max_body_len);
+    let opts = HttpSendOptions {
+        max_headers_len: usize::from(input.max_headers_len),
+        max_body_len: usize::from(input.max_body_len),
+    };
 
     let whole = input.reads.concat();
     let whole: Vec<&[u8]> = [whole.as_slice()].into_iter().collect();
     let split: Vec<&[u8]> = input.reads.iter().map(Vec::as_slice).collect();
 
     let url = Url::parse("http://example.com/").unwrap();
-    let request = HttpRequest::get(url).header("Host", "example.com");
+    let request = HttpRequest::get(url.clone()).header("Host", "example.com");
 
     let exchange = |reads: &[&[u8]]| {
-        let mut send = Http11Send::new(request.clone());
-        send.max_headers_len = max_headers_len;
-        send.max_body_len = max_body_len;
-        check_send(send, reads, max_body_len)
+        let sent = run(http11_send(Io::<Net>::new(), HANDLE, &request, opts), reads);
+        check_send(&url, sent, opts.max_body_len)
     };
 
     assert_eq!(exchange(&split), exchange(&whole));
 
     let exchange = |reads: &[&[u8]]| {
-        let mut send = Http10Send::new(request.clone());
-        send.max_headers_len = max_headers_len;
-        send.max_body_len = max_body_len;
-        check_send(send, reads, max_body_len)
+        let sent = run(http10_send(Io::<Net>::new(), HANDLE, &request, opts), reads);
+        check_send(&url, sent, opts.max_body_len)
     };
 
     assert_eq!(exchange(&split), exchange(&whole));
 
-    let chunks = |reads: &[&[u8]]| check_chunk_stream(reads, max_body_len);
-    assert_eq!(chunks(&split), chunks(&whole));
+    let chunks = |reads: &[&[u8]]| run(check_chunk_stream(opts.max_body_len), reads);
+    let ((split_body, split_end), (whole_body, whole_end)) = (chunks(&split), chunks(&whole));
+    assert_eq!(split_end, whole_end);
 
-    let events = |reads: &[&[u8]]| parse_events(reads, max_headers_len, max_body_len);
+    match split_end {
+        None => assert_eq!(split_body, whole_body),
+        Some(_) => {
+            assert!(split_body.starts_with(&whole_body) || whole_body.starts_with(&split_body))
+        }
+    }
+
+    let events = |reads: &[&[u8]]| parse_events(reads, opts.max_headers_len, opts.max_body_len);
     assert_eq!(events(&split), events(&whole));
 
     for read in &split {
@@ -93,75 +106,92 @@ fuzz_target!(|input: Input| {
     }
 });
 
-fn check_send<C, E>(mut send: C, reads: &[&[u8]], max_body_len: usize) -> Exchange
-where
-    C: HttpCoroutine<Yield = HttpSendYield, Return = Result<HttpSendOutput, E>>,
-    E: Display,
-{
+/// Runs `coroutine`, taking every write and handing `reads` in order,
+/// the empty ones skipped, then the end of the stream a few times at
+/// most.
+fn run<F: Future>(coroutine: F, reads: &[&[u8]]) -> F::Output {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Net, _, _>::new(coroutine, ReadBuffer::new(64, 1 << 20));
     let mut reads = reads.iter().filter(|r| !r.is_empty());
     let mut reads_after_eof = 0;
-    let mut arg: Option<&[u8]> = None;
-
-    let (redirect, response, keep_alive) = loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => {}
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => match reads.next() {
-                Some(read) => arg = Some(read),
-                None => {
-                    reads_after_eof += 1;
-                    assert!(reads_after_eof <= MAX_READS_AFTER_EOF, "spins on EOF");
-                    arg = Some(b"");
-                }
-            },
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect {
-                url,
-                response,
-                keep_alive,
-                ..
-            }) => break (Some(url), response, keep_alive),
-            HttpCoroutineState::Complete(Ok(out)) => break (None, out.response, out.keep_alive),
-            HttpCoroutineState::Complete(Err(err)) => return Exchange::Err(err.to_string()),
-        }
-    };
-
-    assert!(response.body.len() <= max_body_len);
-
-    Exchange::Response {
-        redirect,
-        status: *response.status,
-        headers: response.headers,
-        body: response.body,
-        keep_alive,
-    }
-}
-
-fn check_chunk_stream(reads: &[&[u8]], max_len: usize) -> (Vec<Vec<u8>>, Option<String>) {
-    let mut chunks = Http11ChunksReadStream::default();
-    chunks.max_chunk_len = max_len;
-
-    let mut reads = reads.iter().filter(|r| !r.is_empty());
-    let mut reads_after_eof = 0;
-    let mut arg: Option<&[u8]> = None;
-    let mut frames = Vec::new();
 
     loop {
-        match chunks.resume(arg.take()) {
-            HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::Frame { body }) => {
-                assert!(body.len() <= max_len);
-                frames.push(body);
-            }
-            HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::WantsRead) => {
-                match reads.next() {
-                    Some(read) => arg = Some(read),
+        match pump.resume() {
+            PumpState::Yielded {
+                request: NetYield::Write(_),
+                answer,
+            } => answer.reply(NetOutput::Write(Ok(()))),
+            PumpState::Yielded {
+                request: NetYield::Read((handle, _)),
+                mut answer,
+            } => {
+                let mut rest: &[u8] = match reads.next() {
+                    Some(read) => read,
                     None => {
                         reads_after_eof += 1;
                         assert!(reads_after_eof <= MAX_READS_AFTER_EOF, "spins on EOF");
-                        arg = Some(b"");
+                        b""
                     }
+                };
+
+                loop {
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = spare.len().min(rest.len());
+                    spare[..n].copy_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+
+                    if rest.is_empty() {
+                        answer.filled(handle, n);
+                        break;
+                    }
+
+                    answer.buffers().filled(handle, n);
                 }
             }
-            HttpCoroutineState::Complete(Ok(_)) => return (frames, None),
-            HttpCoroutineState::Complete(Err(err)) => return (frames, Some(err.to_string())),
+            PumpState::Yielded { .. } => panic!("an exchange only reads and writes"),
+            PumpState::Complete(output) => break output,
+        }
+    }
+}
+
+fn check_send<E: Display>(
+    url: &Url,
+    sent: Result<HttpSendOutput, E>,
+    max_body_len: usize,
+) -> Exchange {
+    let out = match sent {
+        Ok(out) => out,
+        Err(err) => return Exchange::Err(err.to_string()),
+    };
+
+    assert!(out.response.body.len() <= max_body_len);
+    let redirect = HttpRedirect::from_response(url, &out.response).map(|r| r.url);
+
+    Exchange::Response {
+        redirect,
+        status: *out.response.status,
+        headers: out.response.headers,
+        body: out.response.body,
+        keep_alive: out.keep_alive,
+    }
+}
+
+/// Reads every piece of a chunked body, bounded per chunk by `max_len`;
+/// gives the pieces concatenated and how the stream ended.
+async fn check_chunk_stream(max_len: usize) -> (Vec<u8>, Option<String>) {
+    let mut chunks = Http11ChunksReadStream::default();
+    chunks.max_chunk_len = max_len;
+
+    let mut body = Vec::new();
+
+    loop {
+        match chunks.next(Io::<Net>::new(), HANDLE).await {
+            Ok(Some(piece)) => {
+                assert!(!piece.is_empty() && piece.len() <= max_len);
+                body.extend(piece);
+            }
+            Ok(None) => return (body, None),
+            Err(err) => return (body, Some(err.to_string())),
         }
     }
 }
@@ -178,18 +208,18 @@ fn parse_events(
     let mut frames = Vec::new();
 
     for read in reads {
-        let mut arg = Some(*read);
+        parser.feed(read);
 
         loop {
-            match parser.resume(arg.take()) {
-                HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
+            match parser.next_frame() {
+                Ok(Some(frame)) => {
                     assert!(frame.data.len() <= max_event_len);
                     assert!(frame.event.as_ref().is_none_or(|e| e.len() <= max_line_len));
                     assert!(frame.id.as_ref().is_none_or(|id| id.len() <= max_line_len));
                     frames.push(frame);
                 }
-                HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => break,
-                HttpCoroutineState::Complete(Err(err)) => return (frames, Some(err)),
+                Ok(None) => break,
+                Err(err) => return (frames, Some(err)),
             }
         }
     }

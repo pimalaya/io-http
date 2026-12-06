@@ -6,6 +6,8 @@ use core::fmt;
 
 use alloc::string::String;
 
+use crate::rfc3986::redact::HttpUrlLog;
+
 /// Header names whose values are redacted in [`core::fmt::Debug`] output.
 pub const HTTP_SENSITIVE_HEADERS: &[&str] = &[
     HTTP_AUTHORIZATION,
@@ -40,7 +42,8 @@ pub const HTTP_TRANSFER_ENCODING: &str = "transfer-encoding";
 pub const HTTP_WWW_AUTHENTICATE: &str = "www-authenticate";
 
 /// Debug view of a header list, the values of
-/// [`HTTP_SENSITIVE_HEADERS`] redacted.
+/// [`HTTP_SENSITIVE_HEADERS`] redacted, and the userinfo and query values
+/// of a [`HTTP_LOCATION`].
 pub(crate) struct HttpHeadersDebug<'a>(pub(crate) &'a [(String, String)]);
 
 impl fmt::Debug for HttpHeadersDebug<'_> {
@@ -49,10 +52,38 @@ impl fmt::Debug for HttpHeadersDebug<'_> {
             let sensitive = HTTP_SENSITIVE_HEADERS
                 .iter()
                 .any(|s| name.eq_ignore_ascii_case(s));
-            let value = if sensitive { "[REDACTED]" } else { value };
+
+            let value = if sensitive {
+                HeaderValueDebug::Redacted
+            } else if name.eq_ignore_ascii_case(HTTP_LOCATION) {
+                HeaderValueDebug::Location(value)
+            } else {
+                HeaderValueDebug::Plain(value)
+            };
+
             (name.as_str(), value)
         });
 
         f.debug_list().entries(headers).finish()
+    }
+}
+
+/// Debug view of one header value.
+enum HeaderValueDebug<'a> {
+    /// A value shown as it is.
+    Plain(&'a str),
+    /// A URL reference, its userinfo and query values redacted.
+    Location(&'a str),
+    /// A sensitive value, redacted whole.
+    Redacted,
+}
+
+impl fmt::Debug for HeaderValueDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(value) => fmt::Debug::fmt(value, f),
+            Self::Location(value) => fmt::Debug::fmt(&HttpUrlLog(value), f),
+            Self::Redacted => fmt::Debug::fmt("[REDACTED]", f),
+        }
     }
 }

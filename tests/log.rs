@@ -2,15 +2,19 @@
 
 #![cfg(feature = "client")]
 
+mod script;
+
 use std::sync::Mutex;
 
+use io_free::{io::Io, net::Net};
 use io_http::{
-    coroutine::*,
-    rfc9110::{request::HttpRequest, send::*},
-    rfc9112::send::Http11Send,
+    rfc9110::{request::HttpRequest, send::HttpSendOptions},
+    rfc9112::send::http11_send,
 };
 use log::{LevelFilter, Log, Metadata, Record};
 use url::Url;
+
+use crate::script::{HANDLE, exchange};
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -40,20 +44,15 @@ fn no_credential_in_logs() {
 
     let response = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=COOKIESECRET\r\nWWW-Authenticate: Basic realm=\"REALMSECRET\"\r\nContent-Length: 2\r\n\r\nok";
 
-    let mut send = Http11Send::new(request);
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => {}
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => arg = Some(response),
-            HttpCoroutineState::Complete(Ok(_)) => break,
-            other => panic!("unexpected result: {other:?}"),
-        }
-    }
+    let send = http11_send(
+        Io::<Net>::new(),
+        HANDLE,
+        &request,
+        HttpSendOptions::default(),
+    );
+    exchange(send, &[response]).output.unwrap();
 
     let lines = LINES.lock().unwrap().join("\n");
-
     for secret in [
         "URLPASSWORD",
         "QUERYSECRET",

@@ -1,24 +1,29 @@
 //! I/O-free coroutine decoding a `Transfer-Encoding: chunked` body
-//! ([RFC 9112 §7.1]) one chunk at a time; suitable for SSE and other
+//! ([RFC 9112 §7.1]) piece by piece; suitable for SSE and other
 //! long-lived streams.
+//!
+//! Each call to [`Http11ChunksReadStream::next`] gives the chunk data that
+//! came, moved out of the host's read buffer: a whole chunk when it is
+//! there, else the part of it read so far, so that no chunk needs to fit
+//! the buffer whole.
 //!
 //! [RFC 9112 §7.1]: https://www.rfc-editor.org/rfc/rfc9112#section-7.1
 
-use core::mem;
+use alloc::{string::String, vec::Vec};
 
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
+use io_free::{
+    io::Io,
+    net::{Handle, NetError, NetRead},
+    vocab::Yields,
 };
-
-use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    rfc9110::{chars::CRLF, send::HTTP_DEFAULT_MAX_BODY_LEN},
-    rfc9112::{chunk::HTTP11_MAX_CHUNK_LINE_LEN, read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN},
-    scan::{crlf_position, position},
+    rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,
+    rfc9112::{
+        chunk::{ChunkDecoder, Decoded, Http11ChunksReadError, Http11ChunksReadOptions},
+        read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN,
+    },
 };
 
 /// Failure causes during the HTTP/1.1 chunked-body streaming flow.
@@ -30,7 +35,10 @@ pub enum Http11ChunksReadStreamError {
     /// The stream reached EOF before the end of the chunked body.
     #[error("HTTP/1.1 read chunks failed: reached unexpected EOF")]
     Eof,
-    /// The chunk size line exceeds [`HTTP11_MAX_CHUNK_LINE_LEN`].
+    /// The chunk size line exceeds
+    /// [`HTTP11_MAX_CHUNK_LINE_LEN`].
+    ///
+    /// [`HTTP11_MAX_CHUNK_LINE_LEN`]: super::chunk::HTTP11_MAX_CHUNK_LINE_LEN
     #[error("HTTP/1.1 read chunks failed: chunk size line exceeds {0} bytes")]
     ChunkLineTooLarge(usize),
     /// A chunk exceeds [`Http11ChunksReadStream::max_chunk_len`].
@@ -43,38 +51,33 @@ pub enum Http11ChunksReadStreamError {
     /// [`Http11ChunksReadStream::max_trailers_len`].
     #[error("HTTP/1.1 read chunks failed: trailers exceed {0} bytes")]
     TrailersTooLarge(usize),
+    /// The host failed the read.
+    #[error("HTTP/1.1 read chunks failed: {0}")]
+    Net(#[source] NetError),
 }
 
-/// Per-step yield emitted by [`Http11ChunksReadStream`]; adds
-/// [`Self::Frame`] to the standard [`HttpYield`] shape.
-#[derive(Debug)]
-pub enum Http11ChunksReadStreamYield {
-    /// The coroutine wants bytes read from the stream and handed back
-    /// on the next resume.
-    WantsRead,
-    /// One decoded chunk, yielded as soon as its bytes are available.
-    Frame {
-        /// The decoded chunk body.
-        body: Vec<u8>,
-    },
+impl From<Http11ChunksReadError> for Http11ChunksReadStreamError {
+    fn from(err: Http11ChunksReadError) -> Self {
+        match err {
+            Http11ChunksReadError::InvalidChunkSize(size) => Self::InvalidChunkSize(size),
+            Http11ChunksReadError::Eof => Self::Eof,
+            Http11ChunksReadError::ChunkLineTooLarge(limit) => Self::ChunkLineTooLarge(limit),
+            Http11ChunksReadError::BodyTooLarge(limit) => Self::ChunkTooLarge(limit),
+            Http11ChunksReadError::InvalidChunkTerminator => Self::InvalidChunkTerminator,
+            Http11ChunksReadError::TrailersTooLarge(limit) => Self::TrailersTooLarge(limit),
+            Http11ChunksReadError::Net(err) => Self::Net(err),
+        }
+    }
 }
 
-#[derive(Debug, Default)]
-enum State {
-    #[default]
-    ChunkSize,
-    ChunkData(usize),
-    Trailers,
-}
-
-/// I/O-free streaming chunked-body decoder. `Complete(Ok(remaining))`
-/// carries bytes already buffered past the trailer section, whose
-/// fields are read and dropped.
+/// I/O-free streaming chunked-body decoder. Trailer fields are read and
+/// dropped; the bytes past the trailer section stay in the host's read
+/// buffer.
 #[derive(Debug)]
 pub struct Http11ChunksReadStream {
     /// Maximum size in bytes of a single chunk. A chunk announcing more
     /// fails the read with [`Http11ChunksReadStreamError::ChunkTooLarge`]
-    /// before any of it is buffered. The stream itself is unbounded.
+    /// before any of it is read. The stream itself is unbounded.
     /// Defaults to [`HTTP_DEFAULT_MAX_BODY_LEN`].
     pub max_chunk_len: usize,
     /// Maximum size in bytes of the trailer section, line ends
@@ -82,13 +85,8 @@ pub struct Http11ChunksReadStream {
     /// [`Http11ChunksReadStreamError::TrailersTooLarge`]. Defaults to
     /// [`HTTP_DEFAULT_MAX_HEADERS_LEN`].
     pub max_trailers_len: usize,
-    state: State,
-    wants_read: bool,
+    decoder: ChunkDecoder,
     done: bool,
-    buf: Vec<u8>,
-    /// Where the bytes not consumed yet start in `buf`.
-    start: usize,
-    trailers_len: usize,
 }
 
 impl Default for Http11ChunksReadStream {
@@ -96,147 +94,53 @@ impl Default for Http11ChunksReadStream {
         Self {
             max_chunk_len: HTTP_DEFAULT_MAX_BODY_LEN,
             max_trailers_len: HTTP_DEFAULT_MAX_HEADERS_LEN,
-            state: State::default(),
-            wants_read: false,
+            decoder: ChunkDecoder::per_chunk(),
             done: false,
-            buf: Vec::new(),
-            start: 0,
-            trailers_len: 0,
         }
     }
 }
 
-impl HttpCoroutine for Http11ChunksReadStream {
-    type Yield = Http11ChunksReadStreamYield;
-    type Return = Result<Vec<u8>, Http11ChunksReadStreamError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> HttpCoroutineState<Self::Yield, Self::Return> {
-        match arg {
-            Some(&[]) => {
-                return HttpCoroutineState::Complete(Err(Http11ChunksReadStreamError::Eof));
-            }
-            Some(data) => {
-                self.buf.drain(..self.start);
-                self.start = 0;
-                self.buf.extend_from_slice(data);
-            }
-            None => {}
+impl Http11ChunksReadStream {
+    /// Reads the next piece of chunk data on `handle`, `None` once the
+    /// last chunk and the trailer section were read.
+    pub async fn next<V: Yields<NetRead>>(
+        &mut self,
+        io: Io<V>,
+        handle: Handle,
+    ) -> Result<Option<Vec<u8>>, Http11ChunksReadStreamError> {
+        if self.done {
+            return Ok(None);
         }
 
-        loop {
-            if self.wants_read {
-                self.wants_read = false;
-                return HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::WantsRead);
+        let Self {
+            max_chunk_len,
+            max_trailers_len,
+            decoder,
+            done,
+        } = self;
+
+        let opts = Http11ChunksReadOptions {
+            max_body_len: *max_chunk_len,
+            max_trailers_len: *max_trailers_len,
+        };
+
+        let read = io.read_until(handle, |mut view| {
+            let mut piece = Vec::new();
+
+            match decoder.decode(&mut view, &mut piece, true, opts) {
+                Ok(Decoded::More) => None,
+                Ok(Decoded::Piece) => Some(Ok(Some(piece))),
+                Ok(Decoded::Done) => {
+                    *done = true;
+                    Some(Ok(None))
+                }
+                Err(err) => Some(Err(err.into())),
             }
+        });
 
-            if self.done {
-                self.buf.drain(..self.start);
-                self.start = 0;
-
-                let remaining = mem::take(&mut self.buf);
-                return HttpCoroutineState::Complete(Ok(remaining));
-            }
-
-            let rest = &self.buf[self.start..];
-
-            match self.state {
-                State::ChunkSize => {
-                    let line_window = rest.len().min(HTTP11_MAX_CHUNK_LINE_LEN + CRLF.len());
-
-                    let Some(crlf) = crlf_position(&rest[..line_window]) else {
-                        if line_window == HTTP11_MAX_CHUNK_LINE_LEN + CRLF.len() {
-                            let limit = HTTP11_MAX_CHUNK_LINE_LEN;
-                            let err = Http11ChunksReadStreamError::ChunkLineTooLarge(limit);
-                            return HttpCoroutineState::Complete(Err(err));
-                        }
-
-                        self.wants_read = true;
-                        continue;
-                    };
-
-                    let ext = match position(&rest[..crlf], |b| b == b';') {
-                        None => crlf,
-                        Some(ext) => {
-                            let exts = String::from_utf8_lossy(rest[ext..crlf].trim_ascii());
-                            trace!("ignore extension(s) `{exts}`");
-                            ext
-                        }
-                    };
-
-                    let chunk_size = String::from_utf8_lossy(rest[..ext].trim_ascii());
-
-                    let is_hex = chunk_size.bytes().all(|b| b.is_ascii_hexdigit());
-
-                    let Some(n) = is_hex
-                        .then(|| usize::from_str_radix(&chunk_size, 16).ok())
-                        .flatten()
-                    else {
-                        let chunk_size = chunk_size.to_string();
-                        let err = Http11ChunksReadStreamError::InvalidChunkSize(chunk_size);
-                        return HttpCoroutineState::Complete(Err(err));
-                    };
-
-                    // NOTE: the checked addition keeps `n + CRLF`
-                    // addressable even when the limit is `usize::MAX`.
-                    if n > self.max_chunk_len || n.checked_add(CRLF.len()).is_none() {
-                        let err = Http11ChunksReadStreamError::ChunkTooLarge(self.max_chunk_len);
-                        return HttpCoroutineState::Complete(Err(err));
-                    }
-
-                    self.start += crlf + CRLF.len();
-
-                    if n == 0 {
-                        debug!("reading trailers");
-                        self.state = State::Trailers;
-                    } else {
-                        debug!("reading chunk of {n} bytes");
-                        self.state = State::ChunkData(n);
-                    }
-                }
-                State::ChunkData(size) if rest.len() < size + CRLF.len() => {
-                    trace!("received incomplete chunk data {}/{size}", rest.len());
-                    self.wants_read = true;
-                    continue;
-                }
-                State::Trailers => {
-                    let room = self.max_trailers_len.saturating_sub(self.trailers_len);
-                    let room = room.saturating_add(CRLF.len());
-                    let line_window = rest.len().min(room);
-
-                    let Some(crlf) = crlf_position(&rest[..line_window]) else {
-                        if line_window == room {
-                            let limit = self.max_trailers_len;
-                            let err = Http11ChunksReadStreamError::TrailersTooLarge(limit);
-                            return HttpCoroutineState::Complete(Err(err));
-                        }
-
-                        self.wants_read = true;
-                        continue;
-                    };
-
-                    self.start += crlf + CRLF.len();
-                    self.trailers_len += crlf;
-
-                    if crlf == 0 {
-                        self.done = true;
-                    } else {
-                        trace!("ignore trailer field of {crlf} bytes");
-                    }
-                }
-                State::ChunkData(size) => {
-                    if rest[size..size + CRLF.len()] != CRLF {
-                        let err = Http11ChunksReadStreamError::InvalidChunkTerminator;
-                        return HttpCoroutineState::Complete(Err(err));
-                    }
-
-                    let body = rest[..size].to_vec();
-                    self.start += size + CRLF.len();
-                    self.state = State::ChunkSize;
-                    return HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::Frame {
-                        body,
-                    });
-                }
-            }
+        match read.await {
+            Ok(next) => next,
+            Err(err) => Err(Http11ChunksReadStreamError::Net(err)),
         }
     }
 }
@@ -245,7 +149,43 @@ impl HttpCoroutine for Http11ChunksReadStream {
 mod tests {
     use alloc::vec;
 
-    use crate::rfc9112::chunk_stream::*;
+    use io_free::net::Net;
+
+    use crate::{
+        rfc9112::{chunk::HTTP11_MAX_CHUNK_LINE_LEN, chunk_stream::*},
+        script::{HANDLE, Run, Step, exchange, exchange_fixed, script},
+    };
+
+    const IO: Io<Net> = Io::new();
+
+    type Pieces = (Vec<Vec<u8>>, Result<(), Http11ChunksReadStreamError>);
+
+    /// Reads every piece of `chunks` over `host`, until the end or an
+    /// error.
+    async fn pieces(mut chunks: Http11ChunksReadStream) -> Pieces {
+        let mut pieces = Vec::new();
+
+        loop {
+            match chunks.next(IO, HANDLE).await {
+                Ok(Some(piece)) => pieces.push(piece),
+                Ok(None) => return (pieces, Ok(())),
+                Err(err) => return (pieces, Err(err)),
+            }
+        }
+    }
+
+    fn collect_all(encoded: &[u8]) -> Vec<Vec<u8>> {
+        let run = exchange(pieces(Http11ChunksReadStream::default()), &[encoded]);
+        assert!(run.unread.is_empty(), "unexpected remaining bytes");
+        let (pieces, end) = run.output;
+        end.unwrap();
+        pieces
+    }
+
+    fn expect_err(chunks: Http11ChunksReadStream, encoded: &[u8]) -> Http11ChunksReadStreamError {
+        let Run { output, .. } = exchange(pieces(chunks), &[encoded]);
+        output.1.unwrap_err()
+    }
 
     #[test]
     fn single_chunk() {
@@ -273,8 +213,7 @@ mod tests {
 
     #[test]
     fn invalid_chunk_size() {
-        let mut coroutine = Http11ChunksReadStream::default();
-        let err = expect_complete_err(&mut coroutine, Some(b":\r\n0\r\n\r\n"));
+        let err = expect_err(Http11ChunksReadStream::default(), b":\r\n0\r\n\r\n");
         let Http11ChunksReadStreamError::InvalidChunkSize(s) = err else {
             panic!("expected InvalidChunkSize, got {err:?}");
         };
@@ -283,29 +222,28 @@ mod tests {
 
     #[test]
     fn max_usize_chunk_size_errors() {
-        let mut coroutine = Http11ChunksReadStream {
+        let chunks = Http11ChunksReadStream {
             max_chunk_len: usize::MAX,
             ..Http11ChunksReadStream::default()
         };
-        let err = expect_complete_err(&mut coroutine, Some(b"FFFFFFFFFFFFFFFF\r\n"));
+        let err = expect_err(chunks, b"FFFFFFFFFFFFFFFF\r\n");
         assert!(matches!(err, Http11ChunksReadStreamError::ChunkTooLarge(_)));
     }
 
     #[test]
     fn chunk_over_limit_errors() {
-        let mut coroutine = Http11ChunksReadStream {
+        let chunks = Http11ChunksReadStream {
             max_chunk_len: 4,
             ..Http11ChunksReadStream::default()
         };
-        let err = expect_complete_err(&mut coroutine, Some(b"5\r\nhello\r\n"));
+        let err = expect_err(chunks, b"5\r\nhello\r\n");
         assert!(matches!(err, Http11ChunksReadStreamError::ChunkTooLarge(4)));
     }
 
     #[test]
     fn chunk_line_over_limit_errors() {
-        let mut coroutine = Http11ChunksReadStream::default();
         let line = [b'0'; HTTP11_MAX_CHUNK_LINE_LEN + 2];
-        let err = expect_complete_err(&mut coroutine, Some(&line));
+        let err = expect_err(Http11ChunksReadStream::default(), &line);
         assert!(matches!(
             err,
             Http11ChunksReadStreamError::ChunkLineTooLarge(_)
@@ -314,70 +252,42 @@ mod tests {
 
     #[test]
     fn incomplete_chunk_size_then_resume() {
-        let mut coroutine = Http11ChunksReadStream::default();
-        expect_wants_read(&mut coroutine, Some(b"5\r"));
-        let body = expect_frame(&mut coroutine, Some(b"\nHello\r\n0\r\n\r\n"));
-        assert_eq!(body, b"Hello");
-        let remaining = expect_complete_ok(&mut coroutine, None);
-        assert!(remaining.is_empty());
+        let steps = [Step::Read(b"5\r"), Step::Read(b"\nHello\r\n0\r\n\r\n")];
+        let run = script(pieces(Http11ChunksReadStream::default()), &steps);
+        let (pieces, end) = run.output;
+        end.unwrap();
+        assert_eq!(pieces, vec![b"Hello".to_vec()]);
+        assert!(run.unread.is_empty());
     }
 
     #[test]
     fn remaining_bytes_after_terminator() {
-        let mut coroutine = Http11ChunksReadStream::default();
-        let body = expect_frame(&mut coroutine, Some(b"5\r\nhello\r\n0\r\n\r\nNEXT"));
-        assert_eq!(body, b"hello");
-        let remaining = expect_complete_ok(&mut coroutine, None);
-        assert_eq!(remaining, b"NEXT");
+        let encoded = b"5\r\nhello\r\n0\r\n\r\nNEXT";
+        let run = exchange(pieces(Http11ChunksReadStream::default()), &[encoded]);
+        let (pieces, end) = run.output;
+        end.unwrap();
+        assert_eq!(pieces, vec![b"hello".to_vec()]);
+        assert_eq!(run.unread, b"NEXT");
     }
 
-    fn collect_all(encoded: &[u8]) -> Vec<Vec<u8>> {
-        let mut coroutine = Http11ChunksReadStream::default();
-        let mut arg: Option<&[u8]> = Some(encoded);
-        let mut frames = Vec::new();
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::Frame { body }) => {
-                    frames.push(body);
-                }
-                HttpCoroutineState::Complete(Ok(remaining)) => {
-                    assert!(remaining.is_empty(), "unexpected remaining bytes");
-                    return frames;
-                }
-                state => panic!("expected Frame or Complete, got {state:?}"),
-            }
-        }
+    #[test]
+    fn chunk_larger_than_a_read_comes_in_pieces() {
+        let steps = [Step::Read(b"a\r\n01234"), Step::Read(b"56789\r\n0\r\n\r\n")];
+        let run = script(pieces(Http11ChunksReadStream::default()), &steps);
+        let (pieces, end) = run.output;
+        end.unwrap();
+        assert_eq!(pieces, vec![b"01234".to_vec(), b"56789".to_vec()]);
     }
 
-    fn expect_wants_read(cor: &mut Http11ChunksReadStream, arg: Option<&[u8]>) {
-        match cor.resume(arg) {
-            HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_frame(cor: &mut Http11ChunksReadStream, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::Frame { body }) => body,
-            state => panic!("expected Frame, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut Http11ChunksReadStream, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            HttpCoroutineState::Complete(Ok(remaining)) => remaining,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut Http11ChunksReadStream,
-        arg: Option<&[u8]>,
-    ) -> Http11ChunksReadStreamError {
-        match cor.resume(arg) {
-            HttpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+    /// A chunk as large as a host buffer that never grows: all of it but
+    /// its last byte comes before the CRLF, which then fits beside it.
+    #[test]
+    fn chunk_filling_a_fixed_buffer_comes_in_pieces() {
+        let reads: [&[u8]; 3] = [b"8\r\n", b"01234567", b"\r\n0\r\n\r\n"];
+        let run = exchange_fixed(pieces(Http11ChunksReadStream::default()), &reads, 8);
+        let (pieces, end) = run.output;
+        end.unwrap();
+        assert_eq!(pieces, vec![b"0123456".to_vec(), b"7".to_vec()]);
+        assert!(run.unread.is_empty());
     }
 }

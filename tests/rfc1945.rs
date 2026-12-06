@@ -1,40 +1,41 @@
 //! Tests for RFC 1945: HTTP/1.0 message syntax.
 //!
-//! All tests drive [`Http10Send`] against a pre-crafted in-memory
+//! All tests drive [`http10_send`] against a pre-crafted in-memory
 //! response buffer. No network connection is made.
 
 #![cfg(feature = "client")]
 
+mod script;
+
+use io_free::{io::Io, net::Net};
 use io_http::{
-    coroutine::*,
-    rfc1945::send::{Http10Send, Http10SendError},
+    rfc1945::send::{Http10SendError, http10_send},
     rfc9110::{request::HttpRequest, send::*},
 };
 use url::Url;
 
-type Step = HttpCoroutineState<HttpSendYield, Result<HttpSendOutput, Http10SendError>>;
+use crate::script::{HANDLE, exchange};
 
-fn test(response: &'static [u8]) -> Step {
-    let url = Url::parse("http://example.com/").unwrap();
-    let request = HttpRequest::get(url).header("Host", "example.com");
+type Sent = Result<HttpSendOutput, Http10SendError>;
 
-    let mut send = Http10Send::new(request);
-    let mut arg: Option<&[u8]> = None;
-    let mut sent = false;
+const IO: Io<Net> = Io::new();
 
-    loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => arg = None,
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) if !sent => {
-                sent = true;
-                arg = Some(response);
-            }
-            // NOTE: after the response, signal EOF so a read-to-EOF
-            // body strategy can terminate.
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => arg = Some(b""),
-            any => return any,
-        }
-    }
+fn url() -> Url {
+    Url::parse("http://example.com/").unwrap()
+}
+
+/// Sends a GET, the server answering `response`, then the end of the
+/// stream so that a read-to-EOF body can terminate.
+fn test(response: &'static [u8]) -> Sent {
+    let request = HttpRequest::get(url()).header("Host", "example.com");
+    test_once(request, HttpSendOptions::default(), response)
+}
+
+/// The redirect `sent` points to, with its response.
+fn redirect(sent: Sent) -> Option<(HttpRedirect, HttpSendOutput)> {
+    let out = sent.ok()?;
+    let redirect = HttpRedirect::from_response(&url(), &out.response)?;
+    Some((redirect, out))
 }
 
 #[test]
@@ -42,7 +43,7 @@ fn http10_200_ok() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert_eq!(*out.response.status, 200),
+        Ok(out) => assert_eq!(*out.response.status, 200),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -52,7 +53,7 @@ fn http10_version() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert_eq!(out.response.version, "HTTP/1.0"),
+        Ok(out) => assert_eq!(out.response.version, "HTTP/1.0"),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -62,7 +63,7 @@ fn body_content_length() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\nhello world";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert_eq!(out.response.body, b"hello world"),
+        Ok(out) => assert_eq!(out.response.body, b"hello world"),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -72,7 +73,7 @@ fn body_read_to_eof() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert_eq!(out.response.body, b"hello world"),
+        Ok(out) => assert_eq!(out.response.body, b"hello world"),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -82,7 +83,7 @@ fn body_empty_on_204() {
     let response = b"HTTP/1.0 204 No Content\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => {
+        Ok(out) => {
             assert_eq!(*out.response.status, 204);
             assert!(out.response.body.is_empty());
         }
@@ -95,7 +96,7 @@ fn body_empty_on_304() {
     let response = b"HTTP/1.0 304 Not Modified\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => {
+        Ok(out) => {
             assert_eq!(*out.response.status, 304);
             assert!(out.response.body.is_empty());
         }
@@ -108,7 +109,7 @@ fn keep_alive_false_by_default() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert!(!out.keep_alive),
+        Ok(out) => assert!(!out.keep_alive),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -118,7 +119,7 @@ fn keep_alive_true_on_connection_keep_alive() {
     let response = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert!(out.keep_alive),
+        Ok(out) => assert!(out.keep_alive),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -128,10 +129,10 @@ fn redirect_301_emits_redirect_yield() {
     let response =
         b"HTTP/1.0 301 Moved Permanently\r\nLocation: http://example.com/new\r\nContent-Length: 0\r\n\r\n";
 
-    match test(response) {
-        HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { url, response, .. }) => {
-            assert_eq!(url.as_str(), "http://example.com/new");
-            assert_eq!(*response.status, 301);
+    match redirect(test(response)) {
+        Some((redirect, out)) => {
+            assert_eq!(redirect.url.as_str(), "http://example.com/new");
+            assert_eq!(*out.response.status, 301);
         }
         other => panic!("unexpected result: {other:?}"),
     }
@@ -142,10 +143,8 @@ fn redirect_same_origin() {
     let response =
         b"HTTP/1.0 302 Found\r\nLocation: http://example.com/other\r\nContent-Length: 0\r\n\r\n";
 
-    match test(response) {
-        HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { same_origin, .. }) => {
-            assert!(same_origin);
-        }
+    match redirect(test(response)) {
+        Some((redirect, _)) => assert!(redirect.same_origin),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -155,10 +154,8 @@ fn redirect_cross_origin_different_host() {
     let response =
         b"HTTP/1.0 302 Found\r\nLocation: http://other.com/\r\nContent-Length: 0\r\n\r\n";
 
-    match test(response) {
-        HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { same_origin, .. }) => {
-            assert!(!same_origin);
-        }
+    match redirect(test(response)) {
+        Some((redirect, _)) => assert!(!redirect.same_origin),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -166,9 +163,13 @@ fn redirect_cross_origin_different_host() {
 #[test]
 fn redirect_without_location_falls_through_to_ok() {
     let response = b"HTTP/1.0 301 Moved Permanently\r\nContent-Length: 0\r\n\r\n";
+    let sent = test(response);
 
-    match test(response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert_eq!(*out.response.status, 301),
+    match sent {
+        Ok(ref out) => {
+            assert_eq!(*out.response.status, 301);
+            assert!(HttpRedirect::from_response(&url(), &out.response).is_none());
+        }
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -178,42 +179,31 @@ fn err_on_malformed_headers() {
     let response = b"NOT HTTP AT ALL\r\n\r\n";
 
     match test(response) {
-        HttpCoroutineState::Complete(Err(_)) => {}
+        Err(_) => {}
         other => panic!("expected Err, got: {other:?}"),
     }
 }
 
-/// Drives `send` against `response` once, then reports EOF.
-fn test_once(mut send: Http10Send, response: &[u8]) -> Step {
-    let mut arg: Option<&[u8]> = None;
-    let mut sent = false;
-
-    loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => arg = None,
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) if !sent => {
-                sent = true;
-                arg = Some(response);
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => arg = Some(b""),
-            any => return any,
-        }
-    }
+/// Drives a send of `request` bounded by `opts` against `response` once,
+/// then reports EOF.
+fn test_once(request: HttpRequest, opts: HttpSendOptions, response: &[u8]) -> Sent {
+    exchange(http10_send(IO, HANDLE, &request, opts), &[response]).output
 }
 
-fn new_send() -> Http10Send {
-    let url = Url::parse("http://example.com/").unwrap();
-    Http10Send::new(HttpRequest::get(url).header("Host", "example.com"))
+fn new_request() -> HttpRequest {
+    HttpRequest::get(url()).header("Host", "example.com")
 }
 
 #[test]
 fn err_on_headers_over_limit() {
     let response = b"HTTP/1.0 200 OK\r\nX-Filler: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
-    let mut send = new_send();
-    send.max_headers_len = 64;
+    let opts = HttpSendOptions {
+        max_headers_len: 64,
+        ..HttpSendOptions::default()
+    };
 
-    match test_once(send, response) {
-        HttpCoroutineState::Complete(Err(Http10SendError::HeadersTooLarge(64))) => {}
+    match test_once(new_request(), opts, response) {
+        Err(Http10SendError::HeadersTooLarge(64)) => {}
         other => panic!("expected HeadersTooLarge, got: {other:?}"),
     }
 }
@@ -221,11 +211,13 @@ fn err_on_headers_over_limit() {
 #[test]
 fn err_on_content_length_over_limit() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\nhello world";
-    let mut send = new_send();
-    send.max_body_len = 5;
+    let opts = HttpSendOptions {
+        max_body_len: 5,
+        ..HttpSendOptions::default()
+    };
 
-    match test_once(send, response) {
-        HttpCoroutineState::Complete(Err(Http10SendError::BodyTooLarge(5))) => {}
+    match test_once(new_request(), opts, response) {
+        Err(Http10SendError::BodyTooLarge(5)) => {}
         other => panic!("expected BodyTooLarge, got: {other:?}"),
     }
 }
@@ -233,11 +225,13 @@ fn err_on_content_length_over_limit() {
 #[test]
 fn err_on_read_to_eof_body_over_limit() {
     let response = b"HTTP/1.0 200 OK\r\n\r\nhello world";
-    let mut send = new_send();
-    send.max_body_len = 5;
+    let opts = HttpSendOptions {
+        max_body_len: 5,
+        ..HttpSendOptions::default()
+    };
 
-    match test_once(send, response) {
-        HttpCoroutineState::Complete(Err(Http10SendError::BodyTooLarge(5))) => {}
+    match test_once(new_request(), opts, response) {
+        Err(Http10SendError::BodyTooLarge(5)) => {}
         other => panic!("expected BodyTooLarge, got: {other:?}"),
     }
 }
@@ -246,22 +240,21 @@ fn err_on_read_to_eof_body_over_limit() {
 fn err_on_eof_before_content_length() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\nhello";
 
-    match test_once(new_send(), response) {
-        HttpCoroutineState::Complete(Err(Http10SendError::Eof)) => {}
+    match test_once(new_request(), HttpSendOptions::default(), response) {
+        Err(Http10SendError::Eof) => {}
         other => panic!("expected Eof, got: {other:?}"),
     }
 }
 
 #[test]
 fn body_empty_on_head() {
-    let url = Url::parse("http://example.com/").unwrap();
-    let mut request = HttpRequest::get(url).header("Host", "example.com");
+    let mut request = new_request();
     request.method = "HEAD".into();
 
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 1234\r\n\r\n";
 
-    match test_once(Http10Send::new(request), response) {
-        HttpCoroutineState::Complete(Ok(out)) => assert!(out.response.body.is_empty()),
+    match test_once(request, HttpSendOptions::default(), response) {
+        Ok(out) => assert!(out.response.body.is_empty()),
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -270,8 +263,8 @@ fn body_empty_on_head() {
 fn keep_alive_false_after_read_to_eof() {
     let response = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\nhello";
 
-    match test_once(new_send(), response) {
-        HttpCoroutineState::Complete(Ok(out)) => {
+    match test_once(new_request(), HttpSendOptions::default(), response) {
+        Ok(out) => {
             assert_eq!(out.response.body, b"hello");
             assert!(!out.keep_alive);
         }
@@ -283,53 +276,72 @@ fn keep_alive_false_after_read_to_eof() {
 fn err_on_conflicting_content_length() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello";
 
-    match test_once(new_send(), response) {
-        HttpCoroutineState::Complete(Err(Http10SendError::InvalidContentLength(len))) => {
-            assert_eq!(len, "2, 5")
-        }
+    match test_once(new_request(), HttpSendOptions::default(), response) {
+        Err(Http10SendError::InvalidContentLength(len)) => assert_eq!(len, "2, 5"),
         other => panic!("expected InvalidContentLength, got: {other:?}"),
     }
 }
 
 #[test]
 fn err_on_endless_interim_responses() {
-    let mut send = new_send();
-    let mut arg: Option<&[u8]> = None;
+    let mut reads = 0;
+    let request = new_request();
+    let send = http10_send(IO, HANDLE, &request, HttpSendOptions::default());
 
-    for _ in 0..1000 {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => {}
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                arg = Some(b"HTTP/1.1 102 Processing\r\n\r\n")
-            }
-            HttpCoroutineState::Complete(Err(Http10SendError::TooManyInterimResponses(_))) => {
-                return;
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
+    let sent = script::run(send, || {
+        reads += 1;
+        assert!(reads <= 1000, "still reading after 1000 interim responses");
+        b"HTTP/1.1 102 Processing\r\n\r\n"
+    });
+
+    match sent.output {
+        Err(Http10SendError::TooManyInterimResponses(_)) => {}
+        other => panic!("unexpected result: {other:?}"),
     }
-
-    panic!("still reading after 1000 interim responses");
 }
 
 #[test]
 fn err_on_request_head_not_valid() {
-    let url = Url::parse("http://example.com/").unwrap();
+    let mut method = HttpRequest::get(url());
+    method.method = "GET /x HTTP/1.0\r\n\r\nGET".into();
+    let name = HttpRequest::get(url()).header("X-A\r\nX-Injected", "1");
+    let value = HttpRequest::get(url()).header("X-A", "1\r\nX-Injected: 2");
 
-    let mut request = HttpRequest::get(url.clone());
-    request.method = "GET /x HTTP/1.0\r\n\r\nGET".into();
-    let method = Http10Send::new(request).resume(None);
+    for request in [method, name, value] {
+        let send = http10_send(IO, HANDLE, &request, HttpSendOptions::default());
+        let run = exchange(send, &[]);
+        assert!(run.written.is_empty(), "wrote {:?}", run.written);
 
-    let request = HttpRequest::get(url.clone()).header("X-A\r\nX-Injected", "1");
-    let name = Http10Send::new(request).resume(None);
-
-    let request = HttpRequest::get(url).header("X-A", "1\r\nX-Injected: 2");
-    let value = Http10Send::new(request).resume(None);
-
-    for step in [method, name, value] {
-        match step {
-            HttpCoroutineState::Complete(Err(Http10SendError::InvalidRequest(_))) => {}
+        match run.output {
+            Err(Http10SendError::InvalidRequest(_)) => {}
             other => panic!("expected InvalidRequest, got: {other:?}"),
         }
+    }
+}
+
+/// A 101 hands the connection to another protocol: it never serves
+/// another HTTP exchange.
+#[test]
+fn switching_protocols_never_reusable() {
+    let response = b"HTTP/1.0 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: other\r\n\r\n";
+
+    match test(response) {
+        Ok(out) => {
+            assert_eq!(*out.response.status, 101);
+            assert!(!out.keep_alive, "a switched connection is reusable");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+/// RFC 9112 §6.1: an HTTP/1.0 message carrying Transfer-Encoding has a
+/// faulty framing, its connection closed after it.
+#[test]
+fn transfer_encoding_never_reusable() {
+    let response = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello";
+
+    match test(response) {
+        Ok(out) => assert!(!out.keep_alive, "HTTP/1.0 with Transfer-Encoding reusable"),
+        other => panic!("unexpected result: {other:?}"),
     }
 }

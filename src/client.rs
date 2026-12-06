@@ -1,148 +1,138 @@
 //! # HTTP client surfaces
 //!
 //! Two traits and one implementation of them. [`HttpClient`] and
-//! [`HttpClientAsync`] carry the request surface: implement the two
-//! pumps and inherit the commands. [`HttpClientStd`] is the opinionated
-//! blocking implementation, wrapping a boxed `Read + Write + Send`
-//! stream.
+//! [`HttpClientAsync`] carry the request surface: implement one `run`
+//! method that pumps a coroutine over the [`Http`] vocabulary, and
+//! inherit every command. [`HttpClientStd`] is the opinionated blocking
+//! implementation: an [`HttpLayer`] answering those coroutines over
+//! pimalaya-stream's [`NetHost`].
 //!
-//! Each [`send`] / [`send_http10`] is self-contained, HTTP having no
-//! session context. With a TLS feature enabled,
-//! [`HttpClientStd::connect`] opens `http://` / `https://` URLs
-//! end-to-end via [`pimalaya_stream::stream::Stream`].
-//!
-//! [`send`]: HttpClient::send
-//! [`send_http10`]: HttpClient::send_http10
+//! The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
+//! feature unification hands it to the host. Without one, an `https`
+//! request fails at its connection.
 
-use core::{future::Future, mem};
+use core::{
+    future::Future,
+    pin::{Pin, pin},
+    time::Duration,
+};
 
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 
-use std::io::{self, Read, Write};
-
+use io_free::{
+    buffer::{ReadBuffer, ReadBuffers},
+    io::Io,
+    net::{Net, NetProfile, NetYield},
+    pump::{Pump, PumpState},
+};
+use pimalaya_stream::net::NetHost;
 use thiserror::Error;
-use url::Url;
 
 use crate::{
-    coroutine::*,
-    rfc1945::send::*,
+    coroutine::{
+        Http, HttpSendError, HttpSendParams, HttpStream, http_send, http_stream_close,
+        http_stream_open, http_stream_read,
+    },
+    layer::{HttpLayer, http_endpoint},
+    rfc1945::send::{Http10SendError, http10_send},
     rfc9110::{
         headers::HTTP_TRANSFER_ENCODING,
         request::HttpRequest,
         response::HttpResponse,
-        send::{HttpSendOutput, HttpSendYield},
+        send::{HttpSendOptions, HttpSendOutput},
     },
-    rfc9112::{chunk_stream::*, read_headers::*, send::*},
+    rfc9112::{chunk::Http11ChunksReadError, read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN, send::*},
     sse::frame::*,
 };
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-mod connect;
+/// The vocabulary token every client command runs with.
+pub const IO: Io<Http> = Io::new();
 
+/// How long a read of [`HttpClientStd`] waits for the server, by default:
+/// 60 s, what the streams of pimalaya-stream waited before.
+pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The capacity the read buffers of [`HttpClientStd`] start with.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
+
+/// The most a read buffer of [`HttpClientStd`] grows to: past the largest
+/// head, so that a head too long fails in its coroutine with
+/// `HeadersTooLarge` before the buffer is full. A body moves out as it is
+/// read and never needs it.
+const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
+
+/// The network vocabulary token the layer of [`HttpClientStd`] runs with.
+const NET: Io<Net> = Io::new();
 
 /// Errors returned by the client surfaces.
 #[derive(Debug, Error)]
 pub enum HttpClientError {
-    /// The HTTP/1.0 send coroutine failed.
+    /// An HTTP/1.0 exchange failed.
     #[error(transparent)]
     Http10Send(#[from] Http10SendError),
-    /// The HTTP/1.1 send coroutine failed.
+    /// An HTTP/1.1 exchange failed.
     #[error(transparent)]
     Http11Send(#[from] Http11SendError),
-    /// The underlying stream failed to read or write.
+    /// An exchange of the [`Http`] vocabulary failed.
     #[error(transparent)]
-    Io(#[from] io::Error),
-    /// The TCP connection or the TLS negotiation failed.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    #[error(transparent)]
-    Tls(#[from] anyhow::Error),
-    /// The URL to connect to carries no host.
-    #[error("HTTP URL `{0}` has no host")]
-    UrlMissingHost(String),
-    /// The URL to connect to carries a scheme the client cannot open.
-    #[error("HTTP URL `{0}` has unsupported scheme `{1}` (expected `http` or `https`)")]
-    UrlUnsupportedScheme(String, String),
-    /// The server answered with a redirect the client never follows.
-    #[error("HTTP server redirected to `{url}` (status `{code}`)")]
-    UnexpectedRedirect {
-        /// The resolved redirect target.
-        url: Url,
-        /// The 3xx status code of the response.
-        code: u16,
-    },
+    Send(#[from] HttpSendError),
     /// The streaming response did not use chunked transfer coding.
     #[error("HTTP streaming requires `Transfer-Encoding: chunked` (got status `{0}`)")]
     StreamingNotChunked(u16),
-    /// The streaming chunked-body decoder failed.
-    #[error(transparent)]
-    ChunkStream(#[from] Http11ChunksReadStreamError),
     /// The Server-Sent Events frame parser failed.
     #[error(transparent)]
     SseFrameParser(#[from] SseFrameParserError),
     /// The implementor's own transport failed.
     ///
-    /// [`HttpClientStd`] reports I/O through [`Self::Io`]; this variant
-    /// exists for implementors whose failures are something else, such
-    /// as a JNI upcall or a runtime-specific socket error.
+    /// [`HttpClientStd`] answers its network failures to the coroutine,
+    /// so they come back in its error; this variant is for failures
+    /// outside any coroutine, such as a JNI upcall or a runtime-specific
+    /// socket error.
     #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
 }
 
-/// Blocking HTTP request surface: implement the two pumps and inherit
-/// the commands.
+/// Blocking HTTP request surface: implement [`run`] and inherit the
+/// commands.
 ///
-/// [`HttpClientStd`] implements it over a `Read + Write` stream; a
-/// caller whose transport is its own (a JNI upcall bridge, an in-memory
-/// test double) implements the same two methods and gets the rest.
+/// [`HttpClientStd`] implements it with an [`HttpLayer`] over
+/// pimalaya-stream's `NetHost`; a caller whose transport is its own (a
+/// platform HTTP stack, a JNI upcall bridge, an in-memory test double)
+/// implements the same one method, answering [`HttpSend`] and the
+/// streaming requests, and gets the rest.
 ///
-/// There are two pumps rather than one because HTTP has two yield
-/// vocabularies. [`run`] takes the plain read/write coroutines, the ones
-/// every client wraps identically. [`run_send`] takes the request
-/// coroutines, which also yield [`HttpSendYield::WantsRedirect`], and
-/// that yield is a policy question: this crate's own client refuses a
-/// redirect, a browser-shaped one would follow it, and a consumer
-/// bounded by an allow-list would inspect it. Making it a required
-/// method puts the decision in the implementor's hands and keeps it out
-/// of the defaults.
+/// [`run`] takes any future, as io-free pumps them: a coroutine of
+/// another vocabulary, or a future that is no coroutine at all, compiles
+/// and panics at its first resume. The commands below run over [`Http`],
+/// as the coroutines of the API crates can.
 ///
-/// The trait is not dyn-compatible, because both pumps are generic. The
-/// dynamism this crate needs lives one layer down, at the boxed stream
-/// [`HttpClientStd`] holds.
+/// A redirect comes back as its 3xx response: the caller decides whether
+/// to follow it ([`HttpRedirect`]).
+///
+/// The trait is not dyn-compatible, because [`run`] is generic.
 ///
 /// [`run`]: Self::run
-/// [`run_send`]: Self::run_send
+/// [`HttpSend`]: crate::coroutine::HttpSend
+/// [`HttpRedirect`]: crate::rfc9110::send::HttpRedirect
 pub trait HttpClient {
-    /// Runs a standard-shape coroutine to completion, fulfilling its
-    /// read and write requests against the transport.
-    fn run<C, T, E>(&mut self, coroutine: C) -> Result<T, HttpClientError>
+    /// Runs a coroutine over [`Http`] to completion, answering its
+    /// requests against the transport.
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, HttpClientError>
     where
-        C: HttpCoroutine<Yield = HttpYield, Return = Result<T, E>>,
+        F: Future<Output = Result<T, E>>,
         HttpClientError: From<E>;
 
-    /// Runs a request coroutine to completion, deciding what a redirect
-    /// means along the way.
-    fn run_send<C, E>(&mut self, coroutine: C) -> Result<HttpSendOutput, HttpClientError>
-    where
-        C: HttpCoroutine<Yield = HttpSendYield, Return = Result<HttpSendOutput, E>>,
-        HttpClientError: From<E>;
-
-    /// Sends one HTTP/1.1 request and reads its response.
-    fn send(&mut self, request: HttpRequest) -> Result<HttpSendOutput, HttpClientError> {
-        self.run_send(Http11Send::new(request))
+    /// Sends one request with the default profile and body bound, and
+    /// receives its response.
+    fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+        self.send_with(HttpSendParams::new(request))
     }
 
-    /// HTTP/1.0 counterpart of [`send`](Self::send).
-    fn send_http10(&mut self, request: HttpRequest) -> Result<HttpSendOutput, HttpClientError> {
-        self.run_send(Http10Send::new(request))
+    /// Sends one request with the profile and body bound of `params`, and
+    /// receives its response.
+    fn send_with(&mut self, params: HttpSendParams) -> Result<HttpResponse, HttpClientError> {
+        self.run(http_send(IO, params))
     }
 }
 
@@ -163,56 +153,91 @@ pub trait HttpClient {
 /// pinning down, and requiring `Send` there would exclude a perfectly
 /// good client built on a thread-affine handle.
 pub trait HttpClientAsync: Send {
-    /// Runs a standard-shape coroutine to completion, fulfilling its
-    /// read and write requests against the transport.
-    fn run<C, T, E>(
+    /// Runs a coroutine over [`Http`] to completion, answering its
+    /// requests against the transport.
+    fn run<F, T, E>(
         &mut self,
-        coroutine: C,
+        coroutine: F,
     ) -> impl Future<Output = Result<T, HttpClientError>> + Send
     where
-        C: HttpCoroutine<Yield = HttpYield, Return = Result<T, E>> + Send,
+        F: Future<Output = Result<T, E>> + Send,
         T: Send,
         E: Send,
         HttpClientError: From<E>;
 
-    /// Runs a request coroutine to completion, deciding what a redirect
-    /// means along the way.
-    fn run_send<C, E>(
-        &mut self,
-        coroutine: C,
-    ) -> impl Future<Output = Result<HttpSendOutput, HttpClientError>> + Send
-    where
-        C: HttpCoroutine<Yield = HttpSendYield, Return = Result<HttpSendOutput, E>> + Send,
-        E: Send,
-        HttpClientError: From<E>;
-
-    /// Sends one HTTP/1.1 request and reads its response.
+    /// Sends one request with the default profile and body bound, and
+    /// receives its response.
     fn send(
         &mut self,
         request: HttpRequest,
-    ) -> impl Future<Output = Result<HttpSendOutput, HttpClientError>> + Send {
-        self.run_send(Http11Send::new(request))
+    ) -> impl Future<Output = Result<HttpResponse, HttpClientError>> + Send {
+        self.send_with(HttpSendParams::new(request))
     }
 
-    /// HTTP/1.0 counterpart of [`send`](Self::send).
-    fn send_http10(
+    /// Sends one request with the profile and body bound of `params`, and
+    /// receives its response.
+    fn send_with(
         &mut self,
-        request: HttpRequest,
-    ) -> impl Future<Output = Result<HttpSendOutput, HttpClientError>> + Send {
-        self.run_send(Http10Send::new(request))
+        params: HttpSendParams,
+    ) -> impl Future<Output = Result<HttpResponse, HttpClientError>> + Send {
+        self.run(http_send(IO, params))
     }
 }
 
-/// Std-blocking HTTP client wrapping a boxed `Read + Write + Send` stream.
+/// Std-blocking HTTP client: pimalaya-stream's [`NetHost`], the layer
+/// keeping one connection per origin on it, and the read buffers of
+/// those connections.
+///
+/// The buffers outlive every request, so bytes a response left unread
+/// stay with their connection, which the layer then refuses to reuse.
 pub struct HttpClientStd {
-    stream: Box<dyn HttpStream>,
+    host: NetHost,
+    buffers: ReadBuffers,
+    layer: HttpLayer,
+    /// How long a read waits for the server when the request asked no
+    /// deadline of its own, `None` waiting for ever.
+    ///
+    /// Defaults to [`HTTP_READ_TIMEOUT`]: a server gone silent, or a
+    /// connection a middle-box dropped, fails the request as lost rather
+    /// than blocking it. An event stream that may stay silent longer
+    /// raises it.
+    ///
+    /// It bounds the connect too, through a proxy or not, the TLS
+    /// handshake and each write to a server not reading: each request sets
+    /// it as the connect and write timeouts of the host
+    /// ([`NetHost::set_connect_timeout`], [`NetHost::set_write_timeout`]),
+    /// replacing those the host held. Only the name resolution waits for
+    /// ever.
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for HttpClientStd {
+    /// A client whose host takes the default TLS and proxy.
+    fn default() -> Self {
+        Self::new(NetHost::default())
+    }
+}
+
+impl HttpClient for HttpClientStd {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, HttpClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        HttpClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
 }
 
 impl HttpClientStd {
-    /// Wraps a pre-connected stream; caller handles TCP and TLS.
-    pub fn new<S: Read + Write + Send + 'static>(stream: S) -> Self {
+    /// Builds a client opening its connections on `host`, with the TLS
+    /// and the proxy of the profile each request names.
+    pub fn new(host: NetHost) -> Self {
         Self {
-            stream: Box::new(stream),
+            host,
+            buffers: ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
+            layer: HttpLayer::default(),
+            read_timeout: Some(HTTP_READ_TIMEOUT),
         }
     }
 
@@ -224,127 +249,123 @@ impl HttpClientStd {
         vec![String::from("http/1.1")]
     }
 
-    /// Replaces the underlying stream (e.g. after `Connection: close` or
-    /// a cross-authority redirect).
-    pub fn set_stream<S: Read + Write + Send + 'static>(&mut self, stream: S) {
-        self.stream = Box::new(stream);
-    }
-}
-
-impl HttpClient for HttpClientStd {
-    fn run<C, T, E>(&mut self, mut coroutine: C) -> Result<T, HttpClientError>
-    where
-        C: HttpCoroutine<Yield = HttpYield, Return = Result<T, E>>,
-        HttpClientError: From<E>,
-    {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                HttpCoroutineState::Complete(Ok(out)) => return Ok(out),
-                HttpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                HttpCoroutineState::Yielded(HttpYield::WantsRead) => {
-                    let n = self.stream.read(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                HttpCoroutineState::Yielded(HttpYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    arg = None;
-                }
-            }
-        }
+    /// The layer answering the requests: its ALPN protocols and head
+    /// limit are the client's.
+    pub fn layer(&mut self) -> &mut HttpLayer {
+        &mut self.layer
     }
 
-    /// Refuses a redirect with [`HttpClientError::UnexpectedRedirect`],
-    /// this client following none: a request carrying credentials must
-    /// not replay them against whatever host a 3xx names, and the
-    /// caller is the only party that knows whether the new target is
-    /// one it meant to talk to.
-    fn run_send<C, E>(&mut self, mut coroutine: C) -> Result<HttpSendOutput, HttpClientError>
-    where
-        C: HttpCoroutine<Yield = HttpSendYield, Return = Result<HttpSendOutput, E>>,
-        HttpClientError: From<E>,
-    {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
+    /// Sends one request as HTTP/1.0 on a connection of its own, closed
+    /// once the response is read, and receives its response.
+    ///
+    /// A redirect comes back as its 3xx response.
+    pub fn send_http10(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+        let alpn = vec![String::from("http/1.0")];
 
-        loop {
-            match coroutine.resume(arg.take()) {
-                HttpCoroutineState::Complete(Ok(out)) => return Ok(out),
-                HttpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    let n = self.stream.read(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    arg = None;
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect {
-                    url, response, ..
-                }) => {
-                    return Err(HttpClientError::UnexpectedRedirect {
-                        url,
-                        code: *response.status,
-                    });
-                }
-            }
-        }
+        let exchange = pin!(async move {
+            let endpoint = http_endpoint(&request.url, alpn)?;
+            let handle = NET.connect(endpoint, NetProfile::default()).await;
+            let handle = handle.map_err(HttpSendError::Connect)?;
+            let opts = HttpSendOptions::default();
+            let sent = http10_send(NET, handle, &request, opts).await;
+            let _ = NET.close(handle).await;
+            Ok::<HttpSendOutput, HttpClientError>(sent?)
+        });
+
+        let Self {
+            host,
+            buffers,
+            read_timeout,
+            ..
+        } = self;
+
+        Ok(net(host, buffers, *read_timeout, exchange)?.response)
     }
-}
 
-impl HttpClientStd {
-    /// Opens an HTTP/1.1 SSE stream; requires `Transfer-Encoding: chunked`.
-    /// Consumes `self` because the connection is dedicated to the stream.
-    pub fn send_streaming(self, request: HttpRequest) -> Result<SseStream, HttpClientError> {
-        let HttpClientStd { mut stream } = self;
-
-        let req_bytes = request.to_http_11_vec().map_err(Http11SendError::from)?;
-        stream.write_all(&req_bytes)?;
-
-        let mut read_headers = Http11HeadersRead::default();
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-
-        let out = loop {
-            match read_headers.resume(arg.take()) {
-                HttpCoroutineState::Complete(Ok(out)) => break out,
-                HttpCoroutineState::Complete(Err(err)) => {
-                    return Err(Http11SendError::from(err).into());
-                }
-                HttpCoroutineState::Yielded(HttpYield::WantsRead) => {
-                    let n = stream.read(&mut buf)?;
-                    if n == 0 {
-                        return Err(Http11SendError::Eof.into());
-                    }
-                    arg = Some(&buf[..n]);
-                }
-                HttpCoroutineState::Yielded(HttpYield::WantsWrite(_)) => {
-                    unreachable!("Http11HeadersRead never writes");
-                }
-            }
+    /// Opens an HTTP/1.1 Server-Sent Events stream; requires
+    /// `Transfer-Encoding: chunked`. Consumes `self`, the client then
+    /// serving the stream alone.
+    pub fn send_streaming(mut self, request: HttpRequest) -> Result<SseStream, HttpClientError> {
+        let params = HttpSendParams {
+            max_body_len: usize::MAX,
+            ..HttpSendParams::new(request)
         };
 
-        let chunked = out
+        let head = self.run(http_stream_open(IO, params))?;
+
+        let chunked = head
             .response
             .header(HTTP_TRANSFER_ENCODING)
             .is_some_and(|enc| enc.eq_ignore_ascii_case("chunked"));
 
         if !chunked {
-            return Err(HttpClientError::StreamingNotChunked(*out.response.status));
+            let _ = self.run(http_stream_close(IO, head.stream));
+            return Err(HttpClientError::StreamingNotChunked(*head.response.status));
         }
 
         Ok(SseStream {
-            stream,
-            chunk_stream: Http11ChunksReadStream::default(),
-            sse_parser: SseFrameParser::default(),
-            pending: None,
-            preread: out.remaining,
-            response: out.response,
-            keep_alive: out.keep_alive,
+            client: self,
+            stream: head.stream,
+            response: head.response,
+            parser: SseFrameParser::default(),
             done: false,
         })
+    }
+
+    /// Runs a coroutine over [`Http`] to completion, each request answered
+    /// by the layer over the host.
+    ///
+    /// The coroutine comes behind a trait object, so this loop compiles
+    /// once per output type, not once per command.
+    fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
+        let Self {
+            host,
+            buffers,
+            layer,
+            read_timeout,
+        } = self;
+
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+
+        loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    let reply = pin!(layer.answer(NET, request));
+                    answer.reply(net(host, buffers, *read_timeout, reply));
+                }
+                PumpState::Complete(output) => break output,
+            }
+        }
+    }
+}
+
+/// Runs a coroutine over the network requests to completion, each answered
+/// by `host`, a read asking no deadline waiting `read_timeout`, and every
+/// connect, handshake and write waiting it at most as the host's connect
+/// and write timeouts.
+fn net<O>(
+    host: &mut NetHost,
+    buffers: &mut ReadBuffers,
+    read_timeout: Option<Duration>,
+    coroutine: Pin<&mut dyn Future<Output = O>>,
+) -> O {
+    host.set_connect_timeout(read_timeout);
+    host.set_write_timeout(read_timeout);
+
+    let mut pump = Pump::<Net, _, _>::new(coroutine, buffers);
+
+    loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: NetYield::Read((handle, timeout)),
+                answer,
+            } => {
+                let ask = NetYield::Read((handle, timeout.or(read_timeout)));
+                host.answer(ask, answer);
+            }
+            PumpState::Yielded { request, answer } => host.answer(request, answer),
+            PumpState::Complete(output) => break output,
+        }
     }
 }
 
@@ -352,13 +373,10 @@ impl HttpClientStd {
 /// [`SseStream::next_frame`] / [`Iterator::next`] blocks until the next
 /// event arrives or the connection closes.
 pub struct SseStream {
-    stream: Box<dyn HttpStream>,
-    chunk_stream: Http11ChunksReadStream,
-    sse_parser: SseFrameParser,
-    pending: Option<Vec<u8>>,
-    preread: Vec<u8>,
+    client: HttpClientStd,
+    stream: HttpStream,
     response: HttpResponse,
-    keep_alive: bool,
+    parser: SseFrameParser,
     done: bool,
 }
 
@@ -370,15 +388,15 @@ impl SseStream {
 
     /// Whether the server signalled the connection can be reused.
     pub fn keep_alive(&self) -> bool {
-        self.keep_alive
+        self.response.keep_alive()
     }
 
     /// Last-event-id seen so far; supply via `Last-Event-ID` on reconnect.
     pub fn last_event_id(&self) -> Option<&str> {
-        self.sse_parser.last_event_id()
+        self.parser.last_event_id()
     }
 
-    /// Drives chunked + SSE decoding until the next event; [`None`] on
+    /// Reads and parses the body until the next event; [`None`] on
     /// connection close or zero-length chunk terminator. A line or an
     /// event over the [`SseFrameParser`] default limits ends the stream.
     pub fn next_frame(&mut self) -> Result<Option<SseFrame>, HttpClientError> {
@@ -387,57 +405,40 @@ impl SseStream {
         }
 
         loop {
-            let arg = self.pending.take();
-            match self.sse_parser.resume(arg.as_deref()) {
-                HttpCoroutineState::Yielded(SseFrameParserYield::Frame(frame)) => {
-                    return Ok(Some(frame));
-                }
-                HttpCoroutineState::Yielded(SseFrameParserYield::WantsBytes) => {
-                    match self.pull_chunk()? {
-                        Some(body) => self.pending = Some(body),
-                        None => {
-                            self.done = true;
-                            return Ok(None);
-                        }
-                    }
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
+            match self.parser.next_frame() {
+                Ok(Some(frame)) => return Ok(Some(frame)),
+                Ok(None) => {}
+                Err(err) => {
                     self.done = true;
                     return Err(err.into());
+                }
+            }
+
+            match self.client.run(http_stream_read(IO, self.stream)) {
+                Ok(Some(piece)) => self.parser.feed(&piece),
+                Ok(None) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.done = true;
+
+                    return match err {
+                        HttpClientError::Send(HttpSendError::Send(
+                            Http11SendError::Eof
+                            | Http11SendError::ReadChunks(Http11ChunksReadError::Eof),
+                        )) => Ok(None),
+                        err => Err(err),
+                    };
                 }
             }
         }
     }
 
-    /// Closes the underlying connection (equivalent to dropping `self`).
-    pub fn close(self) {
-        drop(self);
-    }
-
-    fn pull_chunk(&mut self) -> Result<Option<Vec<u8>>, HttpClientError> {
-        let mut tmp = [0u8; READ_BUFFER_SIZE];
-        let preread = mem::take(&mut self.preread);
-        let mut arg: Option<&[u8]> = if preread.is_empty() {
-            None
-        } else {
-            Some(&preread)
-        };
-
-        loop {
-            match self.chunk_stream.resume(arg.take()) {
-                HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::Frame { body }) => {
-                    return Ok(Some(body));
-                }
-                HttpCoroutineState::Complete(Ok(_remaining)) => return Ok(None),
-                HttpCoroutineState::Yielded(Http11ChunksReadStreamYield::WantsRead) => {
-                    let n = self.stream.read(&mut tmp)?;
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    arg = Some(&tmp[..n]);
-                }
-                HttpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-            }
+    /// Closes the underlying connection.
+    pub fn close(mut self) {
+        if !self.done {
+            let _ = self.client.run(http_stream_close(IO, self.stream));
         }
     }
 }
@@ -453,9 +454,3 @@ impl Iterator for SseStream {
         }
     }
 }
-
-/// Marker for everything the client can run against; the `Send`
-/// supertrait propagates through the `Box<dyn HttpStream>` erasure so
-/// [`HttpClientStd`] stays `Send`.
-trait HttpStream: Read + Write + Send {}
-impl<T: Read + Write + Send + ?Sized> HttpStream for T {}

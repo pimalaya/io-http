@@ -1,21 +1,27 @@
 //! I/O-free coroutine reading and parsing an HTTP/1.X response head
-//! ([RFC 9112 §6]). Composed by `Http10Send`, `Http11Send`, and the SSE
-//! bootstrap.
+//! ([RFC 9112 §6]). Composed by `http10_send`, `http11_send` and the
+//! layer's streams.
+//!
+//! The head is framed in the host's read buffer and consumed from it; the
+//! bytes past it stay there for the body.
 //!
 //! [RFC 9112 §6]: https://www.rfc-editor.org/rfc/rfc9112#section-6
 
 use alloc::{vec, vec::Vec};
 
 use httparse::{EMPTY_HEADER, Error as HttparseError, Response, Status};
+use io_free::{
+    io::Io,
+    net::{Handle, NetError, NetRead, ReadView},
+    vocab::Yields,
+};
 use log::{debug, trace};
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
     rfc1945::version::HTTP_10,
     rfc9110::{
         chars::{CR, LF},
-        headers::HTTP_CONNECTION,
         response::{HttpResponse, HttpResponseBuilder},
         status::HttpStatusCode,
     },
@@ -31,84 +37,108 @@ pub enum Http11HeadersReadError {
     /// The response head could not be parsed.
     #[error("HTTP/1.X read headers failed: parse response headers: {0}")]
     ParseResponseHeaders(HttparseError),
-    /// The response head exceeds [`Http11HeadersRead::max_len`].
+    /// The response head exceeds the limit given to
+    /// [`http11_headers_read`].
     #[error("HTTP/1.X read headers failed: response head exceeds {0} bytes")]
     TooLarge(usize),
     /// The server sent over [`HTTP11_MAX_INTERIM_RESPONSES`] interim
     /// responses.
     #[error("HTTP/1.X read headers failed: more than {0} interim responses")]
     TooManyInterimResponses(usize),
+    /// The host failed the read.
+    #[error("HTTP/1.X read headers failed: {0}")]
+    Net(#[source] NetError),
 }
 
-/// Terminal output of [`Http11HeadersRead`]; the response body is
+/// Terminal output of [`http11_headers_read`]; the response body is
 /// empty at this stage.
 #[derive(Debug)]
 pub struct Http11HeadersReadOutput {
     /// The parsed response, head only.
     pub response: HttpResponse,
-    /// Bytes already buffered past the end of the head.
-    pub remaining: Vec<u8>,
     /// Whether the server signalled the connection can be reused.
     pub keep_alive: bool,
 }
 
-/// Default value of [`Http11HeadersRead::max_len`]: 64 KiB.
+/// Default maximum size in bytes of a response head: 64 KiB.
 pub const HTTP_DEFAULT_MAX_HEADERS_LEN: usize = 64 * 1024;
 
 /// Maximum number of interim 1xx responses skipped before the final
 /// one: 8.
 pub const HTTP11_MAX_INTERIM_RESPONSES: usize = 8;
 
-/// I/O-free coroutine to read and parse an HTTP/1.X response head.
-/// Interim 1xx responses are skipped, except 101.
-#[derive(Debug)]
-pub struct Http11HeadersRead {
-    /// Maximum size in bytes of the response head, status line and
-    /// terminating empty line included. A peer exceeding it fails the
-    /// read with [`Http11HeadersReadError::TooLarge`] instead of growing
-    /// the buffer without bound. It is the only limit on the number of
-    /// headers.
-    pub max_len: usize,
-    buf: Vec<u8>,
+/// Reads and parses an HTTP/1.X response head on `handle`, consuming it
+/// from the host's read buffer. Interim 1xx responses are skipped, except
+/// 101.
+///
+/// `max_len` bounds the head, status line and terminating empty line
+/// included: a peer exceeding it fails the read with
+/// [`Http11HeadersReadError::TooLarge`] instead of growing the buffer
+/// without bound. It is the only limit on the number of headers. The
+/// host's read buffer must take `max_len` bytes and one more, or the
+/// read fails with [`NetError::BufferFull`] first.
+pub async fn http11_headers_read<V: Yields<NetRead>>(
+    io: Io<V>,
+    handle: Handle,
+    max_len: usize,
+) -> Result<Http11HeadersReadOutput, Http11HeadersReadError> {
+    http11_headers_read_seen(io, handle, max_len, &mut false).await
+}
+
+/// Reads a response head as [`http11_headers_read`] does, `seen` turning
+/// true once a byte of it came.
+pub(crate) async fn http11_headers_read_seen<V: Yields<NetRead>>(
+    io: Io<V>,
+    handle: Handle,
+    max_len: usize,
+    seen: &mut bool,
+) -> Result<Http11HeadersReadOutput, Http11HeadersReadError> {
+    let mut scan = HeadScan {
+        max_len,
+        headers_cap: 64,
+        interim: 0,
+        scanned: 0,
+        started: false,
+        parsed_len: 0,
+    };
+
+    let read = io.read_until(handle, |view| {
+        *seen |= !view.data().is_empty();
+        scan.step(view)
+    });
+
+    match read.await {
+        Ok(head) => head,
+        Err(err) => Err(Http11HeadersReadError::Net(err)),
+    }
+}
+
+/// Where the scan of a head stands across reads.
+struct HeadScan {
+    max_len: usize,
     /// How many headers the next parse has room for.
     headers_cap: usize,
     /// How many interim responses were skipped.
     interim: usize,
-    /// How many bytes of `buf` were searched for the end of the head.
+    /// How many unread bytes were searched for the end of the head.
     scanned: usize,
     /// Whether the head started, past the empty lines that may lead it.
     started: bool,
-    /// How many bytes of `buf` the last parse was given.
+    /// How many bytes the last parse was given.
     parsed_len: usize,
 }
 
-impl Default for Http11HeadersRead {
-    fn default() -> Self {
-        Self {
-            max_len: HTTP_DEFAULT_MAX_HEADERS_LEN,
-            buf: Vec::new(),
-            headers_cap: 64,
-            interim: 0,
-            scanned: 0,
-            started: false,
-            parsed_len: 0,
-        }
-    }
-}
-
-impl HttpCoroutine for Http11HeadersRead {
-    type Yield = HttpYield;
-    type Return = Result<Http11HeadersReadOutput, Http11HeadersReadError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> HttpCoroutineState<Self::Yield, Self::Return> {
-        let eof = matches!(arg, Some(&[]));
-
-        if let Some(data) = arg {
-            self.buf.extend_from_slice(data);
-        }
-
+impl HeadScan {
+    /// Looks for a whole head in `view`, consuming it once parsed; `None`
+    /// to read more.
+    fn step(
+        &mut self,
+        mut view: ReadView<'_>,
+    ) -> Option<Result<Http11HeadersReadOutput, Http11HeadersReadError>> {
         loop {
-            let window = &self.buf[..self.buf.len().min(self.max_len)];
+            let eof = view.eof();
+            let data = view.data();
+            let window = &data[..data.len().min(self.max_len)];
             let mut ended = false;
 
             for (i, &b) in window.iter().enumerate().skip(self.scanned) {
@@ -122,14 +152,12 @@ impl HttpCoroutine for Http11HeadersRead {
 
             self.scanned = window.len();
 
-            // NOTE: parsed when the head ends or cannot grow, and each
-            // time it doubles, to fail early on a peer that is not HTTP
-            let cut = eof || self.buf.len() > self.max_len;
+            let cut = eof || data.len() > self.max_len;
             let doubled = window.len() >= self.parsed_len.saturating_mul(2);
 
             if !ended && !cut && !doubled {
                 trace!("received incomplete headers");
-                return HttpCoroutineState::Yielded(HttpYield::WantsRead);
+                return None;
             }
 
             self.parsed_len = window.len();
@@ -139,16 +167,13 @@ impl HttpCoroutine for Http11HeadersRead {
 
             let header_end = match parsed.parse(window) {
                 Ok(Status::Complete(n)) => n,
-                Ok(Status::Partial) if self.buf.len() > self.max_len => {
-                    let err = Http11HeadersReadError::TooLarge(self.max_len);
-                    return HttpCoroutineState::Complete(Err(err));
+                Ok(Status::Partial) if data.len() > self.max_len => {
+                    return Some(Err(Http11HeadersReadError::TooLarge(self.max_len)));
                 }
-                Ok(Status::Partial) if eof => {
-                    return HttpCoroutineState::Complete(Err(Http11HeadersReadError::Eof));
-                }
+                Ok(Status::Partial) if eof => return Some(Err(Http11HeadersReadError::Eof)),
                 Ok(Status::Partial) => {
                     trace!("received incomplete headers");
-                    return HttpCoroutineState::Yielded(HttpYield::WantsRead);
+                    return None;
                 }
                 Err(HttparseError::TooManyHeaders) => {
                     self.headers_cap *= 2;
@@ -156,25 +181,21 @@ impl HttpCoroutine for Http11HeadersRead {
                     continue;
                 }
                 Err(err) => {
-                    return HttpCoroutineState::Complete(Err(
-                        Http11HeadersReadError::ParseResponseHeaders(err),
-                    ));
+                    return Some(Err(Http11HeadersReadError::ParseResponseHeaders(err)));
                 }
             };
 
             let status = parsed.code.map(HttpStatusCode);
 
-            // NOTE: 101 switches protocols, which makes it a final response
             if status.is_some_and(|status| status.is_informational() && *status != 101) {
                 if self.interim == HTTP11_MAX_INTERIM_RESPONSES {
                     let limit = HTTP11_MAX_INTERIM_RESPONSES;
-                    let err = Http11HeadersReadError::TooManyInterimResponses(limit);
-                    return HttpCoroutineState::Complete(Err(err));
+                    return Some(Err(Http11HeadersReadError::TooManyInterimResponses(limit)));
                 }
 
                 debug!("skip interim response");
                 self.interim += 1;
-                self.buf.drain(..header_end);
+                view.consume(header_end);
                 self.scanned = 0;
                 self.started = false;
                 self.parsed_len = 0;
@@ -190,22 +211,14 @@ impl HttpCoroutine for Http11HeadersRead {
             }
 
             let response = builder.build(Vec::new());
-            let remaining = self.buf.split_off(header_end);
+            view.consume(header_end);
 
             debug!("received complete headers");
             trace!("{response:?}");
 
-            let has_option = |option: &str| {
-                response
-                    .header_list(HTTP_CONNECTION)
-                    .any(|o| o.eq_ignore_ascii_case(option))
-            };
-
-            let keep_alive = !has_option("close") && (!is_http10 || has_option("keep-alive"));
-
-            return HttpCoroutineState::Complete(Ok(Http11HeadersReadOutput {
+            let keep_alive = response.keep_alive();
+            return Some(Ok(Http11HeadersReadOutput {
                 response,
-                remaining,
                 keep_alive,
             }));
         }
@@ -214,103 +227,84 @@ impl HttpCoroutine for Http11HeadersRead {
 
 #[cfg(test)]
 mod tests {
-    use crate::rfc9112::read_headers::*;
+    use crate::{
+        rfc9112::read_headers::*,
+        script::{HANDLE, Step, exchange, script},
+    };
+
+    type Read = (
+        Result<Http11HeadersReadOutput, Http11HeadersReadError>,
+        Vec<u8>,
+    );
+
+    fn read(reads: &[&[u8]], max_len: usize) -> Read {
+        let io = Io::<io_free::net::Net>::new();
+        let run = exchange(http11_headers_read(io, HANDLE, max_len), reads);
+        (run.output, run.unread)
+    }
 
     #[test]
     fn parses_complete_head() {
-        let mut coroutine = Http11HeadersRead::default();
         let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
-
-        let out = expect_complete_ok(&mut coroutine, Some(reply));
+        let (out, unread) = read(&[reply], HTTP_DEFAULT_MAX_HEADERS_LEN);
+        let out = out.unwrap();
         assert_eq!(*out.response.status, 200);
         assert_eq!(out.response.version, "HTTP/1.1");
         assert_eq!(out.response.header("content-type"), Some("text/plain"));
-        assert_eq!(out.remaining, b"body");
+        assert_eq!(unread, b"body");
     }
 
     #[test]
     fn incomplete_head_wants_read() {
-        let mut coroutine = Http11HeadersRead::default();
-        expect_wants_read(&mut coroutine, Some(b"HTTP/1.1 200 OK\r\n"));
+        let io = Io::<io_free::net::Net>::new();
+        let steps = [Step::Read(b"HTTP/1.1 200 OK\r\n"), Step::Read(b"\r\n")];
+        let run = script(http11_headers_read(io, HANDLE, 64), &steps);
+        assert_eq!(*run.output.unwrap().response.status, 200);
     }
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut coroutine = Http11HeadersRead::default();
-        let err = expect_complete_err(&mut coroutine, Some(b""));
-        assert!(matches!(err, Http11HeadersReadError::Eof));
+        let (out, _) = read(&[b""], HTTP_DEFAULT_MAX_HEADERS_LEN);
+        assert!(matches!(out, Err(Http11HeadersReadError::Eof)));
     }
 
     #[test]
     fn http10_keep_alive_defaults_false() {
-        let mut coroutine = Http11HeadersRead::default();
-        let reply = b"HTTP/1.0 200 OK\r\n\r\n";
-        let out = expect_complete_ok(&mut coroutine, Some(reply));
+        let (out, _) = read(&[b"HTTP/1.0 200 OK\r\n\r\n"], HTTP_DEFAULT_MAX_HEADERS_LEN);
+        let out = out.unwrap();
         assert!(!out.keep_alive);
         assert_eq!(out.response.version, "HTTP/1.0");
     }
 
     #[test]
     fn http11_keep_alive_defaults_true() {
-        let mut coroutine = Http11HeadersRead::default();
-        let reply = b"HTTP/1.1 200 OK\r\n\r\n";
-        let out = expect_complete_ok(&mut coroutine, Some(reply));
-        assert!(out.keep_alive);
+        let (out, _) = read(&[b"HTTP/1.1 200 OK\r\n\r\n"], HTTP_DEFAULT_MAX_HEADERS_LEN);
+        assert!(out.unwrap().keep_alive);
     }
 
     #[test]
     fn connection_close_overrides_default() {
-        let mut coroutine = Http11HeadersRead::default();
         let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-        let out = expect_complete_ok(&mut coroutine, Some(reply));
-        assert!(!out.keep_alive);
+        let (out, _) = read(&[reply], HTTP_DEFAULT_MAX_HEADERS_LEN);
+        assert!(!out.unwrap().keep_alive);
     }
 
     #[test]
     fn partial_head_over_limit_errors() {
-        let mut coroutine = Http11HeadersRead {
-            max_len: 32,
-            ..Http11HeadersRead::default()
-        };
-        expect_wants_read(&mut coroutine, Some(b"HTTP/1.1 200 OK\r\n"));
-        let err = expect_complete_err(&mut coroutine, Some(b"X-Filler: aaaaaaaaaaaaaaaa\r\n"));
-        assert!(matches!(err, Http11HeadersReadError::TooLarge(32)));
+        let reads: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\n", b"X-Filler: aaaaaaaaaaaaaaaa\r\n"];
+        let (out, _) = read(&reads, 32);
+        assert!(
+            matches!(out, Err(Http11HeadersReadError::TooLarge(32))),
+            "{out:?}"
+        );
     }
 
     #[test]
     fn complete_head_over_limit_errors() {
-        let mut coroutine = Http11HeadersRead {
-            max_len: 16,
-            ..Http11HeadersRead::default()
-        };
-        let err = expect_complete_err(&mut coroutine, Some(b"HTTP/1.1 200 OK\r\n\r\n"));
-        assert!(matches!(err, Http11HeadersReadError::TooLarge(16)));
-    }
-
-    fn expect_wants_read(cor: &mut Http11HeadersRead, arg: Option<&[u8]>) {
-        match cor.resume(arg) {
-            HttpCoroutineState::Yielded(HttpYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut Http11HeadersRead,
-        arg: Option<&[u8]>,
-    ) -> Http11HeadersReadOutput {
-        match cor.resume(arg) {
-            HttpCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut Http11HeadersRead,
-        arg: Option<&[u8]>,
-    ) -> Http11HeadersReadError {
-        match cor.resume(arg) {
-            HttpCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
+        let (out, _) = read(&[b"HTTP/1.1 200 OK\r\n\r\n"], 16);
+        assert!(
+            matches!(out, Err(Http11HeadersReadError::TooLarge(16))),
+            "{out:?}"
+        );
     }
 }

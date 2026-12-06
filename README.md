@@ -4,9 +4,9 @@ HTTP client library for Rust
 
 This library is composed of 3 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole HTTP logic, usable anywhere (`client` feature, enabled by default)
-- Mid-level **light client**: a standard, blocking client wrapping a stream you opened yourself (`std` feature)
-- High-level **full client**: the light client plus TCP connections and TLS negotiations handled for you (`rustls-ring`, `rustls-aws` or `native-tls` feature, each implying `std`)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std-compatible `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere (`client` feature, enabled by default)
+- Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own (`client` feature)
+- High-level **std client**: the layer over a blocking network host, opening TCP and TLS connections for you; the application picks the TLS provider on pimalaya-stream (`std` feature, enabled by default)
 
 ## Table of contents
 
@@ -22,12 +22,13 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines, usable from any blocking or async runtime.
+- **I/O-free coroutines**: no_std `async fn`s on io-free, driven by any blocking or async host.
+- **One connection per origin**: kept alive while the server allows it, checked before reuse, redirects returned to the caller.
 - **HTTP/1.0 and HTTP/1.1**: requests and responses with fixed-length, chunked and read-to-EOF bodies.
 - **Bounded responses**: heads, bodies, chunks, event stream lines and events capped by configurable limits.
-- **Streaming**: chunked responses and server-sent events consumed as they arrive.
+- **Streaming**: bodies and server-sent events consumed piece by piece as they arrive, never held whole.
 - **Authentication**: basic and bearer authorization values, credentials redacted from logs.
-- **Full client**: blocking client with TLS via Rustls (`rustls-ring` default, `rustls-aws`) or Native TLS (`native-tls`).
+- **Std client**: blocking client on pimalaya-stream, with TLS via the provider the application enables there (Rustls with ring or aws-lc, or Native TLS).
 
 > [!TIP]
 > I/O HTTP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-http/latest/features).

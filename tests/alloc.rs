@@ -6,17 +6,30 @@
 
 #![cfg(feature = "client")]
 
+mod script;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    future::Future,
+    pin::pin,
 };
 
+use io_free::{
+    io::{Io, WRITE_CHUNK},
+    net::Net,
+};
 use io_http::{
-    coroutine::*,
-    rfc9110::{request::HttpRequest, send::*},
-    rfc9112::send::Http11Send,
+    coroutine::{
+        Http, HttpSendError, HttpSendParams, http_send, http_stream_open, http_stream_read,
+    },
+    layer::{HttpLayer, http_layer},
+    rfc9110::{request::HttpRequest, send::HttpSendOptions},
+    rfc9112::send::http11_send,
 };
 use url::Url;
+
+use crate::script::{HANDLE, HostOptions, exchange, exchange_with};
 
 thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(0) };
@@ -65,22 +78,20 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
 /// Receives `response` in reads of `read_len` bytes, returns the body.
 fn receive(response: &[u8], read_len: usize) -> Vec<u8> {
     let url = Url::parse("http://example.com/").unwrap();
-    let mut send = Http11Send::new(HttpRequest::get(url));
-    let mut reads = response.chunks(read_len);
-    let mut arg: Option<&[u8]> = None;
+    let request = HttpRequest::get(url);
+    let send = http11_send(
+        Io::<Net>::new(),
+        HANDLE,
+        &request,
+        HttpSendOptions::default(),
+    );
+    let reads: Vec<&[u8]> = response.chunks(read_len).collect();
 
-    loop {
-        match send.resume(arg.take()) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(_)) => {}
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                arg = Some(reads.next().unwrap_or(b""))
-            }
-            HttpCoroutineState::Complete(Ok(out)) => return out.response.body,
-            other => panic!("unexpected result: {other:?}"),
-        }
+    match exchange(send, &reads).output {
+        Ok(out) => out.response.body,
+        other => panic!("unexpected result: {other:?}"),
     }
 }
-
 const BODY_LEN: usize = 4 * 1024 * 1024;
 
 #[test]
@@ -137,4 +148,108 @@ fn head_read_byte_by_byte_not_parsed_at_each_read() {
         "{allocs} allocations for {} reads",
         response.len()
     );
+}
+
+/// A response of [`BODY_LEN`] bytes in one chunk when `chunked`, else
+/// with its length.
+fn large_response(chunked: bool) -> Vec<u8> {
+    let head = match chunked {
+        true => format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{BODY_LEN:x}\r\n"),
+        false => format!("HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\n\r\n"),
+    };
+
+    let mut response = head.into_bytes();
+    response.resize(response.len() + BODY_LEN, b'x');
+
+    if chunked {
+        response.extend(b"\r\n0\r\n\r\n");
+    }
+
+    response
+}
+
+/// Runs `inner`, a coroutine over the HTTP requests, through the layer,
+/// the server sending `response` in reads of 16 KiB.
+fn through_layer<F: Future>(inner: F, response: &[u8]) -> F::Output {
+    let inner = pin!(inner);
+    let mut layer = HttpLayer::default();
+    let reads: Vec<&[u8]> = response.chunks(16 * 1024).collect();
+    exchange(http_layer(Io::<Net>::new(), inner, &mut layer), &reads).output
+}
+
+fn params() -> HttpSendParams {
+    HttpSendParams::new(HttpRequest::get(Url::parse("http://example.com/").unwrap()))
+}
+
+#[test]
+fn layer_body_held_once() {
+    for chunked in [false, true] {
+        let response = large_response(chunked);
+        let send = http_send(Io::<Http>::new(), params());
+
+        let (sent, peak, _) = measure(|| through_layer(send, &response));
+
+        assert_eq!(sent.unwrap().body.len(), BODY_LEN);
+        assert!(peak < BODY_LEN + BODY_LEN / 8, "peak of {peak} bytes");
+    }
+}
+
+#[test]
+fn streamed_body_never_held_whole() {
+    for chunked in [false, true] {
+        let response = large_response(chunked);
+
+        let stream = async {
+            let io = Io::<Http>::new();
+            let head = http_stream_open(io, params()).await?;
+            let mut len = 0;
+
+            while let Some(piece) = http_stream_read(io, head.stream).await? {
+                len += piece.len();
+            }
+
+            Ok::<_, HttpSendError>(len)
+        };
+
+        let (len, peak, _) = measure(|| through_layer(stream, &response));
+
+        assert_eq!(len.unwrap(), BODY_LEN);
+        assert!(peak < BODY_LEN / 16, "peak of {peak} bytes");
+    }
+}
+
+/// A request of [`BODY_LEN`] bytes goes in writes of at most
+/// [`WRITE_CHUNK`], its body never copied whole beside it: the host drops
+/// each write once measured.
+#[test]
+fn request_written_in_chunks_never_copied_whole() {
+    let url = Url::parse("http://example.com/").unwrap();
+    let request = HttpRequest {
+        method: "PUT".into(),
+        ..HttpRequest::get(url)
+    };
+    let request = request.body(vec![b'x'; BODY_LEN]);
+    let response: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+    let opts = HostOptions {
+        keep_written: false,
+        ..HostOptions::default()
+    };
+
+    let (run, peak, _) = measure(|| {
+        let send = http11_send(
+            Io::<Net>::new(),
+            HANDLE,
+            &request,
+            HttpSendOptions::default(),
+        );
+        exchange_with(send, &[response], opts)
+    });
+
+    assert_eq!(*run.output.unwrap().response.status, 204);
+    assert!(
+        run.largest_write <= WRITE_CHUNK,
+        "write of {}",
+        run.largest_write
+    );
+    assert!(peak < BODY_LEN / 16, "peak of {peak} bytes");
 }

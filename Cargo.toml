@@ -17,13 +17,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "rustls-ring"]
-client = []
-std = ["client"]
-rustls-ring = ["std", "pimalaya-stream/rustls-ring", "dep:anyhow", "dep:pimalaya-stream"]
-rustls-aws = ["std", "pimalaya-stream/rustls-aws", "dep:anyhow", "dep:pimalaya-stream"]
-native-tls = ["std", "pimalaya-stream/native-tls", "dep:anyhow", "dep:pimalaya-stream"]
-vendored = ["pimalaya-stream?/vendored"]
+default = ["client", "std"]
+client = ["dep:io-free"]
+std = ["client", "dep:pimalaya-stream", "pimalaya-stream/net"]
 
 [[example]]
 name = "std_http10"
@@ -43,22 +39,27 @@ required-features = ["std"]
 [[example]]
 name = "std_http11"
 path = "examples/std_http11.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [dev-dependencies]
 env_logger = "0.11"
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 url = { version = "2.5", default-features = false }
 
 [dependencies]
-anyhow = { version = "1", optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
 httparse = { version = "1.10", default-features = false }
+io-free = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
 thiserror = { version = "2", default-features = false }
 url = { version = "2.5", default-features = false }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

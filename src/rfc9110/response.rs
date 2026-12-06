@@ -6,9 +6,12 @@ use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
-#[cfg(feature = "client")]
-use crate::rfc9110::headers::HTTP_CONTENT_LENGTH;
 use crate::rfc9110::{headers::HttpHeadersDebug, status::HttpStatusCode};
+#[cfg(feature = "client")]
+use crate::{
+    rfc1945::version::HTTP_10,
+    rfc9110::headers::{HTTP_CONNECTION, HTTP_CONTENT_LENGTH, HTTP_TRANSFER_ENCODING},
+};
 
 /// An incoming HTTP response. Header names are stored lowercase.
 ///
@@ -64,6 +67,42 @@ impl HttpResponse {
         }
 
         Ok(len)
+    }
+
+    #[cfg(feature = "client")]
+    /// Whether the server lets the connection be reused (RFC 9112 §9.3):
+    /// never after `Connection: close`, and over HTTP/1.0 only after
+    /// `Connection: keep-alive`.
+    ///
+    /// Never after a 101 either, the connection having gone to another
+    /// protocol, nor after a faulty framing: Transfer-Encoding over
+    /// HTTP/1.0 (RFC 9112 §6.1), or beside Content-Length, which may smuggle
+    /// another response (RFC 9112 §6.3). A lone `identity` coding, which
+    /// the exchanges ignore, is no Transfer-Encoding here either.
+    pub(crate) fn keep_alive(&self) -> bool {
+        let has_option = |option: &str| {
+            self.header_list(HTTP_CONNECTION)
+                .any(|o| o.eq_ignore_ascii_case(option))
+        };
+
+        let mut codings = self
+            .header_list(HTTP_TRANSFER_ENCODING)
+            .filter(|coding| !coding.is_empty());
+
+        let coded = match (codings.next(), codings.next()) {
+            (None, _) => false,
+            (Some(only), None) => !only.eq_ignore_ascii_case("identity"),
+            (Some(_), Some(_)) => true,
+        };
+
+        let has_length = self.header(HTTP_CONTENT_LENGTH).is_some();
+        let faulty = coded && (self.version == HTTP_10 || has_length);
+
+        if *self.status == 101 || faulty || has_option("close") {
+            return false;
+        }
+
+        self.version != HTTP_10 || has_option("keep-alive")
     }
 }
 
@@ -212,5 +251,39 @@ mod tests {
         assert!(!debug.contains("secret-token"), "got {debug}");
         assert!(debug.contains("application/json"), "got {debug}");
         assert!(debug.contains("body: [31 bytes]"), "got {debug}");
+    }
+
+    /// A location, absolute or relative, keeps its host and path but not
+    /// its userinfo nor its query values.
+    #[test]
+    fn debug_redacts_the_location_userinfo_and_query() {
+        let locations = [
+            "https://alice:hunter2@other.example.com/x?token=s3cr3t#frag",
+            "/x?token=s3cr3t",
+            "//alice:hunter2@other.example.com/x",
+        ];
+
+        let shown = [
+            "\"https://[REDACTED]@other.example.com/x?token=[REDACTED]\"",
+            "\"/x?token=[REDACTED]\"",
+            "\"[REDACTED]\"",
+        ];
+
+        for (location, shown) in locations.into_iter().zip(shown) {
+            let response = HttpResponse {
+                status: HttpStatusCode(302),
+                version: "HTTP/1.1".into(),
+                headers: vec![("location".into(), location.into())],
+                body: Vec::new(),
+            };
+            let debug = format!("{response:?}");
+
+            assert!(!debug.contains("hunter2"), "got {debug}");
+            assert!(!debug.contains("s3cr3t"), "got {debug}");
+            assert!(
+                debug.contains(&format!("(\"location\", {shown})")),
+                "got {debug}"
+            );
+        }
     }
 }

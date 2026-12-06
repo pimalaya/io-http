@@ -1,0 +1,247 @@
+//! Tests for the std client against loopback servers.
+
+#![cfg(feature = "std")]
+
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use io_free::net::NetError;
+use io_http::{
+    client::{HttpClient, HttpClientError, HttpClientStd},
+    coroutine::HttpSendError,
+    rfc9110::request::HttpRequest,
+};
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use url::Url;
+
+/// Reads up to the end of a request head, `None` once the client closed.
+fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut byte = [0];
+
+    while !request.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).unwrap() {
+            1 => request.push(byte[0]),
+            _ => return None,
+        }
+    }
+
+    Some(request)
+}
+
+fn client() -> HttpClientStd {
+    HttpClientStd::new(NetHost::new(Tls::default(), Proxy::None))
+}
+
+fn listen() -> (TcpListener, Url) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    (listener, url)
+}
+
+#[test]
+fn send_reuses_its_connection() {
+    let (listener, url) = listen();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+
+        for body in ["one", "two"] {
+            read_head(&mut stream).unwrap();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}");
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+
+    let mut client = client();
+    let one = client.send(HttpRequest::get(url.clone())).unwrap();
+    let two = client.send(HttpRequest::get(url)).unwrap();
+
+    assert_eq!(one.body, b"one");
+    assert_eq!(two.body, b"two");
+    server.join().unwrap();
+}
+
+#[test]
+fn send_fails_on_a_silent_server() {
+    let (listener, url) = listen();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_head(&mut stream).unwrap();
+        read_head(&mut stream)
+    });
+
+    let mut client = client();
+    client.read_timeout = Some(Duration::from_millis(100));
+
+    match client.send(HttpRequest::get(url)) {
+        Err(HttpClientError::Send(HttpSendError::Net(NetError::TimedOut))) => {}
+        other => panic!("expected TimedOut, got {other:?}"),
+    }
+
+    drop(client);
+    assert_eq!(server.join().unwrap(), None);
+}
+
+/// A server accepting the connection and never answering the ClientHello
+/// fails the request once the read timeout passed, set after the client
+/// was built: the handshake is bounded as the reads are.
+#[test]
+fn send_fails_on_a_silent_tls_server_at_the_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
+
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(30));
+        drop(stream);
+    });
+
+    let (done, wait) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut client = client();
+        client.read_timeout = Some(Duration::from_millis(100));
+        let _ = done.send(client.send(HttpRequest::get(url)));
+    });
+
+    let sent = wait.recv_timeout(Duration::from_secs(2));
+    let sent = sent.expect("send still blocked 2 s past a 100 ms read timeout");
+
+    match sent {
+        Err(HttpClientError::Send(HttpSendError::Connect(NetError::TimedOut))) => {}
+        other => panic!("expected TimedOut, got {other:?}"),
+    }
+}
+
+/// A server that stops reading fails a large request once the read
+/// timeout passed: the write is bounded as the reads are.
+#[test]
+fn send_fails_on_a_server_not_reading_at_the_read_timeout() {
+    let (listener, url) = listen();
+
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(30));
+        drop(stream);
+    });
+
+    let (done, wait) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut client = client();
+        client.read_timeout = Some(Duration::from_millis(100));
+        let request = HttpRequest::get(url).body(vec![b'x'; 64 << 20]);
+        let _ = done.send(client.send(request));
+    });
+
+    let sent = wait.recv_timeout(Duration::from_secs(2));
+    let sent = sent.expect("send still writing 2 s past a 100 ms read timeout");
+
+    match sent {
+        Err(HttpClientError::Send(HttpSendError::Net(NetError::TimedOut))) => {}
+        other => panic!("expected TimedOut, got {other:?}"),
+    }
+}
+
+#[test]
+fn send_http10_opens_and_closes_its_own_connection() {
+    let (listener, url) = listen();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_head(&mut stream).unwrap();
+        stream
+            .write_all(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        (request, read_head(&mut stream))
+    });
+
+    let response = client().send_http10(HttpRequest::get(url)).unwrap();
+    let (request, after) = server.join().unwrap();
+
+    assert_eq!(response.body, b"ok");
+    assert!(request.starts_with(b"GET / HTTP/1.0\r\n"));
+    assert_eq!(after, None, "the connection stayed open");
+}
+
+/// The server closes a kept-alive connection as the next request arrives
+/// (the keep-alive race): the GET goes again on a new connection.
+#[test]
+fn reused_connection_lost_is_retried() {
+    let (listener, url) = listen();
+
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        read_head(&mut first).unwrap();
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .unwrap();
+        read_head(&mut first).unwrap();
+        drop(first);
+
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(300));
+
+        let (mut second, _) = listener.accept().ok()?;
+        second.set_nonblocking(false).unwrap();
+        read_head(&mut second).unwrap();
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .unwrap();
+        Some(())
+    });
+
+    let mut client = client();
+    let one = client.send(HttpRequest::get(url.clone())).unwrap();
+    let two = client.send(HttpRequest::get(url));
+    let retried = server.join().unwrap();
+
+    assert_eq!(one.body, b"one");
+    assert!(retried.is_some(), "the GET was not sent again");
+    assert_eq!(two.unwrap().body, b"two");
+}
+
+/// A connection refused fails before any byte of the request went, a
+/// connection lost after the request went fails mid-exchange: the caller
+/// tells them apart.
+#[test]
+fn refused_and_lost_connections_differ() {
+    let (listener, url) = listen();
+    drop(listener);
+
+    let refused = client().send(HttpRequest::get(url));
+
+    let (listener, url) = listen();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        drop(stream);
+    });
+
+    let lost = client().send(HttpRequest::get(url));
+    server.join().unwrap();
+
+    let kind = |sent: &Result<_, HttpClientError>| match sent {
+        Err(HttpClientError::Send(err)) => format!("{:?}", core::mem::discriminant(err)),
+        other => format!("{other:?}"),
+    };
+
+    assert_ne!(kind(&refused), kind(&lost), "{refused:?} and {lost:?}");
+    assert!(
+        matches!(
+            refused,
+            Err(HttpClientError::Send(HttpSendError::Connect(_)))
+        ),
+        "{refused:?}"
+    );
+}

@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING**: Ported the coroutines onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking io-free's network reads and writes that a host answers, in place of `HttpCoroutine::resume` with the bytes read and the `HttpYield`/`HttpSendYield` yields: `Http11Send::new(request)` is `rfc9112::send::http11_send(io, handle, &request, opts)`, `Http10Send` is `rfc1945::send::http10_send`, `Http11HeadersRead` is `rfc9112::read_headers::http11_headers_read`, `Http11ChunksRead` is `rfc9112::chunk::http11_chunks_read` (limits in `Http11ChunksReadOptions`), and `Http11ChunksReadStream` keeps its name with an `async fn next`. The limits of an exchange moved to `rfc9110::send::HttpSendOptions`; the errors keep their names and gain a `Net` variant for host failures.
+- **BREAKING**: Responses are framed in the host's read buffer: the body moves out as it is read, copied once, and the bytes past a response stay in the buffer for the next coroutine on the stream. The `remaining` fields of `HttpSendOutput` and `Http11HeadersReadOutput` are gone, and so is `Http11ChunksReadOutput`.
+- **BREAKING**: A redirect is returned as its 3xx response, never yielded: `HttpSendYield::WantsRedirect` is gone, and `rfc9110::send::HttpRedirect::from_response` gives the target and whether it stays on the same origin. Only a 301, 302, 303, 307 or 308 redirects: a 300, 304 or 305 carrying a location no longer does.
+- **BREAKING**: `Http11ChunksReadStream::next` gives the chunk data as it comes, a whole chunk when it is there, else the part read so far, so that no chunk needs to fit the read buffer; only the last byte of a chunk waits for its CRLF.
+- **BREAKING**: `sse::frame::SseFrameParser` takes bytes with `feed` and gives events with `next_frame`; `SseFrameParserYield` is gone.
+- **BREAKING**: The well-known probe asks `HttpSend`: `Http11WellKnown` is `rfc8615::well_known::http_well_known`, `prepare_request` is `http_well_known_request`, and `Http11WellKnownOutput`/`Http11WellKnownError` are `HttpWellKnownOutput` (without `keep_alive`) and `HttpWellKnownError`.
+- **BREAKING**: `HttpClient` and `HttpClientAsync` require one `run` over the `coroutine::Http` vocabulary and give `send` and `send_with` as default methods; `run_send` and `send_http10` left the traits, and `send` returns the response, a redirect included. `HttpClientStd` answers with the layer over pimalaya-stream's `NetHost`, opening a connection per origin: `HttpClientStd::new` takes a `NetHost`, and `connect`, `set_stream` and the wrapped stream are gone; `send_http10` is a method of its own, on a connection opened and closed for it. `HttpClientError` loses `Io`, `Tls`, `UrlMissingHost`, `UrlUnsupportedScheme`, `UnexpectedRedirect` and `ChunkStream`, and gains `Send`.
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, and the `anyhow` dependency: an application picks its TLS provider on pimalaya-stream. `std` pulls pimalaya-stream with `net` and joins the defaults (`["client", "std"]`); `client` pulls io-free.
+- **BREAKING**: Removed the `coroutine::HttpCoroutine` trait, `HttpCoroutineState`, `HttpSendYield`, `rfc9112::chunk_stream::Http11ChunksReadStreamYield` and the `http_try!` macro. `coroutine::HttpYield` keeps its name for another type: the request sum of the `coroutine::Http` vocabulary (`Send`, `StreamOpen`, `StreamRead`, `StreamClose`), answered with an `HttpOutput`.
+
+### Added
+
+- `coroutine::HttpSend`, the exchange request of the API crates: a request, its `NetProfile` and a body bound up (`HttpSendParams`), an owned `Result<HttpResponse, HttpSendError>` back. `HttpStreamOpen`, `HttpStreamRead` and `HttpStreamClose` stream a body piece by piece. Together they form the `coroutine::Http` vocabulary, each forwarding as is through a layer and failing with a network error.
+- `layer::HttpLayer` and `layer::http_layer`, answering the `Http` vocabulary over the network requests: one connection per origin (scheme, host, port, profile), checked before reuse and reopened when the server closed it or refused reuse, TCP or TLS offering `http/1.1` from the URL.
+
+  The check reads the idle connection asking a zero timeout (`layer::HTTP_LAYER_PROBE_TIMEOUT`), which io-free defines as a read of only what is already there, so a reuse costs no timer tick; `HttpLayer::probe` turns it off for a host whose reads cannot time out. A GET, HEAD, PUT, DELETE, OPTIONS or TRACE lost with a reused connection before any byte of its response came (the server closing it as the request went) is sent again once on a new connection. An exchange dropped mid-way (a `select!`, a timeout) leaves its connection to the layer, which closes it at its next call or at `close`.
+
+- `coroutine::HttpSendError::Connect`, the failure of a connection that could not open (the connect, an implicit TLS handshake): no byte of the request was written, apart from `Net`, a failure mid-exchange.
+- `coroutine::HttpSendError::is_refused`, `true` for a request refused before any byte of it was sent (an unsupported URL scheme, a URL with no host, a head that cannot be serialised, an unknown stream), so that a caller tells it from a failure of the exchange (`Connect`, `Net`, any other `Send`), which may succeed once sent again.
+- `client::HTTP_READ_TIMEOUT` and `HttpClientStd::read_timeout`, 60 s by default: a request against a silent server fails with `TimedOut`. Each request sets it as the connect and write timeouts of its `NetHost`, so it bounds the connect too, through a proxy or not, the TLS handshake, and each write to a server that stops reading.
+- `coroutine::http_send`, `http_stream_open`, `http_stream_read` and `http_stream_close`, each asking one request of the `Http` vocabulary, their future named `coroutine::HttpYielding`; `HttpStream` names a stream the host opened and `HttpStreamHead` holds it with the response head; `coroutine::HttpStreamIo` bounds a coroutine asking the three streaming requests.
+- `HttpLayer::answer`, answering one request of the `Http` vocabulary, and `send`, `stream_open`, `stream_read` and `stream_close`, each answering its own, for a host pumping the vocabulary itself; `HttpLayer::close` closes every connection, the streams' too. The fields `HttpLayer::alpn` (`http/1.1` by default) and `HttpLayer::max_headers_len` set the protocols an `https` connection offers and the limit of a response head.
+- `client::IO`, the vocabulary token every command of `HttpClient` and `HttpClientAsync` runs with; `HttpClientStd::layer`, the layer answering its requests (its ALPN protocols and head limit); `Default` for `HttpClientStd`, a client whose `NetHost` takes the default TLS and proxy.
+- `rfc3986::redact::HttpUrlLog`, a URL or a URL reference shown with its secrets redacted, for a log line or an error message, in `Display` and `Debug`: its userinfo marked `[REDACTED]@`, each query value redacted behind its key, the fragment dropped, the control characters of a reference escaped. It shows a URL as the `Debug` of a request, a response's `Location` and `HttpRedirect` do, so that the API crates log and print the URLs a server answered under the same policy.
+
+### Fixed
+
+- A URL whose host is an IPv6 address connects to the address, not to its bracketed form.
+- A 101 response is no longer reported reusable, its connection having gone to another protocol.
+- An HTTP/1.0 response carrying Transfer-Encoding, and a response carrying Transfer-Encoding beside Content-Length, are no longer reported reusable (RFC 9112 §6.1 and §6.3). A lone `identity` coding still counts as none.
+- A chunk about the size of the host's read buffer no longer fails with `BufferFull`: only its last byte waits for its CRLF.
+- The `Debug` of `HttpRedirect` and `HttpWellKnownOutput`, and of a `Location` header in a request or a response (so the exchange's trace line), no longer prints the userinfo and the query values of the URL: a server may put a password or a token there.
+
 ## [0.9.0] - 2026-11-21
 
 ### Changed

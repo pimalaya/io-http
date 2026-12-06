@@ -4,13 +4,13 @@
 
 //! # io-http
 //!
-//! I/O-free HTTP client coroutines. Every network exchange is a
-//! resumable state machine that emits read and write requests instead
-//! of performing I/O itself: the caller owns the socket and pumps the
-//! coroutine with the bytes it read, whatever the runtime (blocking,
+//! I/O-free HTTP client coroutines, on [io-free](io_free). Every
+//! exchange is a plain `async fn` asking requests of its host (connect,
+//! read, write, close) instead of performing I/O itself: the host owns
+//! the sockets and answers the requests, whatever the runtime (blocking,
 //! async, in-memory tests). The `client` feature gates the coroutines,
-//! and the `std` feature ships a ready-made std-blocking pump for
-//! callers who just want a working client.
+//! and the `std` feature ships a ready-made blocking client for callers
+//! who just want a working one.
 //!
 //! ## Layout: one folder per RFC
 //!
@@ -21,42 +21,39 @@
 //! in as its own RFC modules alongside the existing ones.
 //! [`rfc9110`] holds the version-agnostic semantics shared by every
 //! wire format: the request and response types, status codes, header
-//! name constants, authentication challenge parsing, and the output
-//! and yield types common to both send coroutines. [`rfc1945`]
-//! implements the HTTP/1.0 wire protocol and [`rfc9112`] the HTTP/1.1
-//! one: each ships its request serialiser and send coroutine, and
-//! HTTP/1.1 adds the response-head parser plus two chunked
-//! transfer-coding decoders (whole-body and streaming).
+//! name constants, authentication challenge parsing, and the options and
+//! output common to both exchanges. [`rfc1945`] implements the HTTP/1.0
+//! wire protocol and [`rfc9112`] the HTTP/1.1 one: each ships its
+//! request serialiser and exchange, and HTTP/1.1 adds the response-head
+//! reader plus two chunked transfer-coding decoders (whole-body and
+//! streaming).
 //!
 //! Around the wire protocols, [`rfc6750`] and [`rfc7617`] provide the
 //! bearer and basic authorization header helpers, with secrets
-//! redacted from debug output; [`rfc8615`] wraps the HTTP/1.1 send
-//! coroutine into a well-known URI discovery coroutine surfacing the
-//! redirect target; [`rfc3986`] builds a URL from path segments, each
-//! encoded on its own and dot segments refused.
+//! redacted from debug output; [`rfc8615`] probes a well-known URI and
+//! surfaces the redirect target; [`rfc3986`] builds a URL from path
+//! segments, each encoded on its own and dot segments refused.
 //!
-//! Two modules span the RFC modules and therefore live at the crate
-//! root: [`coroutine`] defines the coroutine contract every state
-//! machine implements, and [`sse`] parses W3C Server-Sent Events
-//! frames (a WHATWG HTML Living Standard, not an RFC, hence its own
-//! name). The optional [`client`] module (`std` feature) is the
-//! std-blocking pump: a light client wrapping any stream you opened
-//! yourself, or a full client opening the TCP/TLS connection itself
-//! when one of the TLS features is enabled.
+//! ## Two levels of requests
 //!
-//! ## The coroutine contract
+//! The exchanges of [`rfc1945`] and [`rfc9112`] ask io-free's network
+//! requests on a stream the caller opened, and frame the response in the
+//! host's read buffer: the body moves out as it is read, and the bytes
+//! past the response stay there.
 //!
-//! Every coroutine implements [`coroutine::HttpCoroutine`]: a resume
-//! method taking the bytes read since the last step and returning
-//! either an intermediate yield or a terminal completion. Standard
-//! coroutines yield the shared read/write requests of
-//! [`coroutine::HttpYield`]; richer coroutines declare their own yield
-//! type, like the send coroutines surfacing 3xx redirects to the
-//! caller instead of following them, or the streaming decoders
-//! yielding one frame at a time. Completion carries a per-coroutine
-//! output or error; the [`http_try`] macro chains an inner coroutine
-//! step inside an outer resume, re-yielding and short-circuiting like
-//! the question mark operator.
+//! The API crates built on io-http (JMAP, WebDAV, Graph and the others)
+//! ask one level higher: [`coroutine`] defines [`HttpSend`], a request
+//! and the network profile it connects with going up, an owned response
+//! coming back, and the requests streaming a body piece by piece. An
+//! application answers them with the [`layer`], which keeps one
+//! connection per origin over the network requests, or with an HTTP
+//! stack of its own. A redirect is a response like any other: nothing in
+//! the crate follows it.
+//!
+//! [`sse`] parses W3C Server-Sent Events frames (a WHATWG HTML Living
+//! Standard, not an RFC, hence its own name), fed with the pieces of a
+//! streamed body. The optional [`client`] module (`std` feature) is the
+//! blocking client: the layer over pimalaya-stream's network host.
 //!
 //! ## Conventions
 //!
@@ -67,6 +64,8 @@
 //! `Sse` family keeps its own deliberate namespace. Logging follows
 //! the library rules: state changes at debug level, in-process steps
 //! and data dumps at trace level.
+//!
+//! [`HttpSend`]: coroutine::HttpSend
 
 extern crate alloc;
 #[cfg(feature = "std")]
@@ -78,6 +77,9 @@ pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod coroutine;
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod layer;
 pub mod rfc1945;
 pub mod rfc3986;
 pub mod rfc6750;
@@ -89,6 +91,8 @@ pub mod rfc9110;
 pub mod rfc9112;
 #[cfg(feature = "client")]
 mod scan;
+#[cfg(all(test, feature = "client"))]
+mod script;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod sse;

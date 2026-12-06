@@ -20,6 +20,15 @@ impl HttpRequest {
     /// caller did not set one. Fails on a method, a header name or a
     /// header value that would add a line to the message.
     pub fn to_http_11_vec(&self) -> Result<Vec<u8>, HttpRequestError> {
+        let mut bytes = self.to_http_11_head()?;
+        bytes.reserve_exact(self.body.len());
+        bytes.extend(&self.body);
+        Ok(bytes)
+    }
+
+    /// Serialises the head of this request as an HTTP/1.1 message, up to
+    /// the empty line the body follows, as [`Self::to_http_11_vec`] does.
+    pub(crate) fn to_http_11_head(&self) -> Result<Vec<u8>, HttpRequestError> {
         self.validate()?;
 
         let mut bytes = Vec::new();
@@ -45,8 +54,6 @@ impl HttpRequest {
             bytes.extend(HTTP_HOST.as_bytes());
             bytes.extend(b": ");
             bytes.extend(host.as_bytes());
-            // NOTE: `Url` drops the port when it is the scheme
-            // default, which is exactly when Host must omit it too.
             if let Some(port) = self.url.port() {
                 bytes.extend(format!(":{port}").as_bytes());
             }
@@ -69,7 +76,6 @@ impl HttpRequest {
         bytes.extend(b": ");
         bytes.extend(body_len.as_bytes());
         bytes.extend(CRLF_CRLF);
-        bytes.extend(&self.body);
 
         Ok(bytes)
     }

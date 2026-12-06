@@ -1,8 +1,9 @@
 //! HTTP/1.1 request via the std-blocking [`HttpClientStd`].
 //!
-//! Requires one of the TLS feature flags (`rustls-ring`, `rustls-aws`
-//! or `native-tls`) so the client can open both `http://` and
-//! `https://` URLs end-to-end via [`pimalaya_stream`].
+//! The client keeps one connection per origin on pimalaya-stream's
+//! network host, which opens both `http://` and `https://` URLs; the
+//! application picks the TLS provider on pimalaya-stream, here
+//! `rustls-ring` through the dev-dependencies.
 //!
 //! # Usage
 //!
@@ -17,7 +18,6 @@ use io_http::{
     rfc9110::request::HttpRequest,
 };
 use log::info;
-use pimalaya_stream::tls::Tls;
 use url::Url;
 
 fn main() {
@@ -28,22 +28,16 @@ fn main() {
         Err(_) => "https://example.com/".parse().unwrap(),
     };
 
-    info!("connect to {url}");
-    let mut client = HttpClientStd::connect(&url, &Tls::default()).unwrap();
-
-    let host = url.host_str().unwrap().to_owned();
-    let request = HttpRequest::get(url)
-        .header("Host", &host)
-        .header("Connection", "close");
-
-    let output = client.send(request).unwrap();
+    info!("send to {url}");
+    let mut client = HttpClientStd::default();
+    let response = client.send(HttpRequest::get(url)).unwrap();
 
     println!("-------------------------");
     println!("-------- HEADERS --------");
     println!("-------------------------");
-    println!("{} {}", output.response.version, *output.response.status);
+    println!("{} {}", response.version, *response.status);
 
-    for (key, val) in &output.response.headers {
+    for (key, val) in &response.headers {
         println!("{key}: {val}");
     }
 
@@ -51,5 +45,5 @@ fn main() {
     println!("--------- BODY ----------");
     println!("-------------------------");
 
-    print!("{}", String::from_utf8_lossy(&output.response.body));
+    print!("{}", String::from_utf8_lossy(&response.body));
 }

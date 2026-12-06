@@ -1,0 +1,73 @@
+---
+cairn: spec
+capability: messages
+status: current
+---
+
+# Messages and helpers
+
+The version-agnostic pieces around the exchanges: requests and responses (RFC 9110), authorization values (RFC 6750, RFC 7617), authentication challenges, URL building (RFC 3986), and well-known probes (RFC 8615).
+
+### Requirement: Debug output redacts secrets
+
+The `Debug` of a request and of a response SHALL redact the URL's userinfo and query values and the values of the sensitive headers, show a `Location` header as `HttpUrlLog` shows it (a path starting with a single `/` keeping its path, any other relative reference redacted whole), and print a body as its length. The `Debug` of `HttpRedirect` and of `HttpWellKnownOutput` SHALL show their URL redacted the same way, their fields keeping it whole. Bearer and basic credentials SHALL keep their secret in a `SecretString`, redacted from their `Debug`.
+
+#### Scenario: A response setting a cookie
+- GIVEN a response with `Set-Cookie: sid=abc123` and a token in its body
+- WHEN it is printed with `{:?}`
+- THEN neither `abc123` nor the token appears, the content type and the body length do
+
+#### Scenario: A redirect to a URL carrying secrets
+- GIVEN a `302` to `https://alice:hunter2@other.example.com/x?token=s3cr3t`
+- WHEN the response, its `HttpRedirect` and the well-known output of a probe answered with it are printed with `{:?}`
+- THEN neither `hunter2` nor `s3cr3t` appears, `other.example.com/x` does
+
+### Requirement: Header lookups ignore case
+
+`HttpResponse::header` SHALL return the first header whose name matches, case-insensitively; response header names SHALL be stored lowercased.
+
+#### Scenario: Two headers of one name
+- GIVEN `X-Foo: first` then `x-foo: second`
+- WHEN `x-foo` is looked up
+- THEN it is `first`
+
+### Requirement: Challenges are parsed whatever their shape
+
+`HttpChallenge::parse_all` SHALL split a `WWW-Authenticate` value into challenges, telling a parameter from a new scheme by the `=` after its first token, keeping quoted commas, skipping `token68` blobs, and SHALL never return a scheme or a parameter without a name.
+
+#### Scenario: Two challenges
+- GIVEN `Basic realm="a, b", Bearer error="invalid_token"`
+- WHEN it is parsed
+- THEN it gives `basic` with realm `a, b`, and `bearer` with its error
+
+### Requirement: URL segments are encoded one by one
+
+`http_url_build` SHALL append each segment to a base URL encoded on its own, and SHALL refuse a dot segment, tabs and line breaks included, so that no segment climbs out of the base.
+
+#### Scenario: A segment hiding a dot segment
+- GIVEN a segment `.\t.`
+- WHEN it is appended
+- THEN the build fails
+
+### Requirement: A well-known probe tells its redirect
+
+`http_well_known_request` SHALL build a GET on `/.well-known/{service}` keeping the base's scheme, host and port, and `http_well_known` SHALL send it with `HttpSend` and give the response with the redirect target and its origin, when the response is a redirect.
+
+#### Scenario: A redirect to the service
+- GIVEN a probe answered `301` with `Location: /caldav`
+- WHEN it completes
+- THEN its redirect URL ends in `/caldav`, same origin
+
+### Requirement: A URL is shown redacted for a log line
+
+`rfc3986::redact::HttpUrlLog` SHALL show a URL or a URL reference with its userinfo marked `[REDACTED]@`, each query value redacted behind its key (a pair without `=` redacted whole) and no fragment, the scheme, host, port and path kept, the same way as the `Debug` of a request shows its URL. A reference that does not parse as a URL SHALL keep its path when it starts with a single `/`, and SHALL be redacted whole otherwise. Its `Display` SHALL print it bare and its `Debug` between quotes, the control characters, quotes and backslashes of a reference escaped.
+
+#### Scenario: A URL holding a password and a token
+- GIVEN `https://alice:hunter2@example.com:8443/a/b?token=s3cr3t&page=2&bare#frag`
+- WHEN it is printed through `HttpUrlLog` with `{}` and `{:?}`
+- THEN both show `https://[REDACTED]@example.com:8443/a/b?token=[REDACTED]&page=[REDACTED]&[REDACTED]`, the second between quotes
+
+#### Scenario: References that are not URLs
+- GIVEN `/x?token=s3cr3t#frag`, `//alice:hunter2@example.com/x` and `x?token=s3cr3t`
+- WHEN each is printed through `HttpUrlLog`
+- THEN the first shows `/x?token=[REDACTED]`, the other two `[REDACTED]`
