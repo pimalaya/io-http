@@ -5,12 +5,11 @@
 //!
 //! [RFC 8615]: https://www.rfc-editor.org/rfc/rfc8615
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{format, string::String};
 
 use io_free::{io::Io, vocab::Yields};
-use thiserror::Error;
 use url::{ParseError, Url};
 
 use crate::{
@@ -35,14 +34,41 @@ pub const HTTP_WELL_KNOWN_MAX_REDIRECTS: usize = 5;
 /// Its [`Display`](fmt::Display) and [`Debug`](fmt::Debug) show an
 /// invalid base URL as [`HttpUrlLog`] does, redacted whole unless it is a
 /// path: the base may hold a password.
-#[derive(Error)]
 pub enum HttpWellKnownError {
     /// The base URL could not be parsed.
-    #[error("HTTP well-known failed: invalid base URL `{}`", HttpUrlLog(.1))]
-    InvalidBaseUrl(#[source] ParseError, String),
+    InvalidBaseUrl(ParseError, String),
     /// The exchange failed.
-    #[error("HTTP well-known failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
+}
+
+impl fmt::Display for HttpWellKnownError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidBaseUrl(_, base) => {
+                write!(
+                    f,
+                    "HTTP well-known failed: invalid base URL `{}`",
+                    HttpUrlLog(base)
+                )
+            }
+            Self::Send(_) => f.write_str("HTTP well-known failed"),
+        }
+    }
+}
+
+impl Error for HttpWellKnownError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidBaseUrl(err, _) => Some(err),
+            Self::Send(err) => Some(err),
+        }
+    }
+}
+
+impl From<HttpSendError> for HttpWellKnownError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl fmt::Debug for HttpWellKnownError {

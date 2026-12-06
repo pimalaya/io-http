@@ -122,3 +122,12 @@ The exchange SHALL log the request and response with the URL's userinfo and quer
 - GIVEN a request with a password in its URL, a token in its query and its `Authorization`, and a response setting a cookie
 - WHEN it is exchanged with trace logging
 - THEN no secret appears in the log lines, the names still do
+
+### Requirement: An error message says its own level once
+
+Every error SHALL be written by hand, with its own `Display` and `Error`. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (a parser's message) MAY print it. A transparent variant SHALL show its inner error's message and hand on its inner error's source.
+
+#### Scenario: A connection refused
+- GIVEN an exchange whose connect fails with a network error
+- WHEN its error chain is walked through `source()`
+- THEN it reads "HTTP send failed: cannot connect", then "Network request failed", then the system's cause, none repeating the next

@@ -8,6 +8,8 @@
 //!
 //! [RFC 9112 §7.1]: https://www.rfc-editor.org/rfc/rfc9112#section-7.1
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -19,7 +21,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     rfc9110::{chars::CRLF, send::HTTP_DEFAULT_MAX_BODY_LEN},
@@ -32,31 +33,63 @@ use crate::{
 pub const HTTP11_MAX_CHUNK_LINE_LEN: usize = 4 * 1024;
 
 /// Failure causes during the HTTP/1.1 chunked-body read flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Http11ChunksReadError {
     /// The chunk size line is not a valid hexadecimal integer.
-    #[error("HTTP/1.1 read chunks failed: invalid chunk size `{0}`")]
     InvalidChunkSize(String),
     /// The stream reached EOF before the end of the chunked body.
-    #[error("HTTP/1.1 read chunks failed: reached unexpected EOF")]
     Eof,
     /// The chunk size line exceeds [`HTTP11_MAX_CHUNK_LINE_LEN`].
-    #[error("HTTP/1.1 read chunks failed: chunk size line exceeds {0} bytes")]
     ChunkLineTooLarge(usize),
     /// The decoded body would exceed
     /// [`Http11ChunksReadOptions::max_body_len`].
-    #[error("HTTP/1.1 read chunks failed: body exceeds {0} bytes")]
     BodyTooLarge(usize),
     /// The chunk data is not followed by CRLF.
-    #[error("HTTP/1.1 read chunks failed: chunk data not followed by CRLF")]
     InvalidChunkTerminator,
     /// The trailer section exceeds
     /// [`Http11ChunksReadOptions::max_trailers_len`].
-    #[error("HTTP/1.1 read chunks failed: trailers exceed {0} bytes")]
     TrailersTooLarge(usize),
     /// The host failed the read.
-    #[error("HTTP/1.1 read chunks failed: {0}")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for Http11ChunksReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidChunkSize(size) => {
+                write!(
+                    f,
+                    "HTTP/1.1 read chunks failed: invalid chunk size `{size}`"
+                )
+            }
+            Self::Eof => f.write_str("HTTP/1.1 read chunks failed: reached unexpected EOF"),
+            Self::ChunkLineTooLarge(n) => {
+                write!(
+                    f,
+                    "HTTP/1.1 read chunks failed: chunk size line exceeds {n} bytes"
+                )
+            }
+            Self::BodyTooLarge(n) => {
+                write!(f, "HTTP/1.1 read chunks failed: body exceeds {n} bytes")
+            }
+            Self::InvalidChunkTerminator => {
+                f.write_str("HTTP/1.1 read chunks failed: chunk data not followed by CRLF")
+            }
+            Self::TrailersTooLarge(n) => {
+                write!(f, "HTTP/1.1 read chunks failed: trailers exceed {n} bytes")
+            }
+            Self::Net(_) => f.write_str("HTTP/1.1 read chunks failed"),
+        }
+    }
+}
+
+impl Error for Http11ChunksReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// The limits of [`http11_chunks_read`].

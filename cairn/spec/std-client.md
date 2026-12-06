@@ -10,7 +10,7 @@ How a caller sends requests: the `HttpClient` and `HttpClientAsync` traits an ap
 
 ### Requirement: The trait pair runs coroutines over Http
 
-`HttpClient` and `HttpClientAsync` SHALL each require one `run` method, running a coroutine over the `Http` vocabulary, and SHALL give every command as a default method over it: `send` and `send_with`. `send` SHALL give the response, a redirect included, never refusing it. The async twin SHALL return `Send` futures, so that a command moves onto a spawned task. The pair, `HttpClientError` and `IO` SHALL build under the `client` feature, without std. Their docs SHALL say that the host stamps the profile, that the coroutines read with no deadline of their own, and that a host hands a 3xx back unchanged, answering `HttpRedirectDecide` to decide one.
+`HttpClient` and `HttpClientAsync` SHALL each require one `run` method, running a coroutine over the `Http` vocabulary, and SHALL give every command as a default method over it: `send` and `send_with`. `send` SHALL give the response, a redirect included, never refusing it. The async twin SHALL return `Send` futures, so that a command moves onto a spawned task. The pair, `HttpClientError` and `IO` SHALL build under the `client` feature, without std. Their docs SHALL say that the host stamps the profile, that the coroutines read with no deadline of their own, that a host hands a 3xx back unchanged, answering `HttpRedirectDecide` to decide one, and that a host resends only a safe request, a write lost with a reused connection failing with its network error, sent once.
 
 #### Scenario: A tokio client
 - GIVEN a client implementing `HttpClientAsync::run` with the layer over tokio sockets

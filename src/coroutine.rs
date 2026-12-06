@@ -108,7 +108,6 @@ use io_free::{
     vocab::{Request, Yields},
 };
 use log::{debug, trace};
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -170,29 +169,52 @@ impl HttpSendParams {
 }
 
 /// Why an exchange failed.
-#[derive(Debug, Error)]
+///
+/// [`Self::Send`] is transparent: it shows its inner error's message and
+/// hands on its inner error's source.
+#[derive(Debug)]
 pub enum HttpSendError {
     /// The request URL carries a scheme other than `http` and `https`.
-    #[error("HTTP send failed: unsupported URL scheme `{0}`")]
     UrlUnsupportedScheme(String),
     /// The request URL carries no host.
-    #[error("HTTP send failed: URL has no host")]
     UrlMissingHost,
     /// The connection could not be opened (the connect, or the TLS
     /// handshake it runs): no byte of the request was written.
-    #[error("HTTP send failed: connect: {0}")]
-    Connect(#[source] NetError),
+    Connect(NetError),
     /// The exchange failed, its connection closed.
-    #[error(transparent)]
     Send(Http11SendError),
     /// The connection or the host failed once the exchange started, or
     /// the host interrupted it.
-    #[error("HTTP send failed: {0}")]
-    Net(#[source] NetError),
+    Net(NetError),
     /// A streaming request named a stream the host does not hold, never
     /// opened or already ended.
-    #[error("HTTP stream {0:?} unknown")]
     UnknownStream(HttpStream),
+}
+
+impl fmt::Display for HttpSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UrlUnsupportedScheme(scheme) => {
+                write!(f, "HTTP send failed: unsupported URL scheme `{scheme}`")
+            }
+            Self::UrlMissingHost => f.write_str("HTTP send failed: URL has no host"),
+            Self::Connect(_) => f.write_str("HTTP send failed: cannot connect"),
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("HTTP send failed"),
+            Self::UnknownStream(stream) => write!(f, "HTTP stream {stream:?} unknown"),
+        }
+    }
+}
+
+impl Error for HttpSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Connect(err) => Some(err),
+            Self::Send(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 impl HttpSendError {
@@ -248,21 +270,37 @@ impl From<Http11SendError> for HttpSendError {
 /// on the way answers with [`HttpClientError::http_send_error`].
 ///
 /// The errors of the API crates call it from their own
-/// `http_send_error`. A variant marked `#[error(transparent)]` forwards
-/// `source` to the source of its inner error, skipping the inner error
-/// itself, so such a variant hands its inner error to the walk:
+/// `http_send_error`. A transparent variant forwards `source` to the
+/// source of its inner error, skipping the inner error itself, so such a
+/// variant hands its inner error to the walk:
 ///
 /// ```rust
-/// use core::error::Error;
+/// use core::{error::Error, fmt};
 ///
 /// use io_http::coroutine::{HttpSendError, http_send_error};
 ///
-/// #[derive(Debug, thiserror::Error)]
+/// #[derive(Debug)]
 /// enum ApiError {
-///     #[error("API status {0}")]
 ///     Status(u16),
-///     #[error(transparent)]
 ///     Transport(Box<dyn Error + Send + Sync>),
+/// }
+///
+/// impl fmt::Display for ApiError {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         match self {
+///             Self::Status(status) => write!(f, "API status {status}"),
+///             Self::Transport(err) => fmt::Display::fmt(err, f),
+///         }
+///     }
+/// }
+///
+/// impl Error for ApiError {
+///     fn source(&self) -> Option<&(dyn Error + 'static)> {
+///         match self {
+///             Self::Status(_) => None,
+///             Self::Transport(err) => err.source(),
+///         }
+///     }
 /// }
 ///
 /// impl ApiError {
@@ -724,9 +762,16 @@ mod tests {
         assert_eq!(decided, HttpRedirectDecision::FollowWithAuth);
     }
 
-    #[derive(Debug, Error)]
-    #[error("platform failure")]
+    #[derive(Debug)]
     struct PlatformError;
+
+    impl fmt::Display for PlatformError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("platform failure")
+        }
+    }
+
+    impl Error for PlatformError {}
 
     #[test]
     fn a_host_fails_an_exchange_with_its_own_error() {
@@ -1048,14 +1093,28 @@ mod tests {
         assert!(matches!(asks[3], HttpYield::StreamClose(HttpStream(1))));
     }
 
-    #[derive(Debug, Error)]
+    #[derive(Debug)]
     enum ApiError {
-        #[error("API status {0}")]
         Status(u16),
-        #[error("API call failed: {0}")]
-        Client(#[source] HttpClientError),
-        #[error(transparent)]
-        Send(#[from] HttpSendError),
+        Client(HttpClientError),
+    }
+
+    impl fmt::Display for ApiError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Status(status) => write!(f, "API status {status}"),
+                Self::Client(_) => f.write_str("API call failed"),
+            }
+        }
+    }
+
+    impl Error for ApiError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Status(_) => None,
+                Self::Client(err) => Some(err),
+            }
+        }
     }
 
     /// The walk finds the failure of the exchange wherever it lies in the
@@ -1098,5 +1157,55 @@ mod tests {
         assert!(transport(lost()).http_send_error().is_some());
         assert!(HttpClientError::Send(lost()).http_send_error().is_some());
         assert!(HttpClientError::Send(refused()).http_send_error().is_none());
+    }
+
+    /// Each message of a chain says its own level once: none repeats the
+    /// message of the error its `source` returns (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+
+        use crate::{
+            rfc1945::send::Http10SendError,
+            rfc8615::well_known::HttpWellKnownError,
+            rfc9110::request::HttpRequestError,
+            rfc9112::{
+                chunk::Http11ChunksReadError, chunk_stream::Http11ChunksReadStreamError,
+                read_headers::Http11HeadersReadError,
+            },
+        };
+
+        let failed = || NetError::Failed(Arc::new(PlatformError));
+        let invalid = || HttpRequestError::InvalidMethod("G T".into());
+        let chunks = || Http11ChunksReadError::Net(failed());
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(HttpSendError::Connect(failed())),
+            Box::new(HttpSendError::Net(failed())),
+            Box::new(HttpSendError::Send(Http11SendError::ReadChunks(chunks()))),
+            Box::new(Http11SendError::Net(failed())),
+            Box::new(Http11SendError::ReadChunks(chunks())),
+            Box::new(Http11SendError::InvalidRequest(invalid())),
+            Box::new(Http10SendError::Net(failed())),
+            Box::new(Http10SendError::InvalidRequest(invalid())),
+            Box::new(Http11HeadersReadError::Net(failed())),
+            Box::new(Http11ChunksReadStreamError::Net(failed())),
+            Box::new(HttpWellKnownError::Send(HttpSendError::Net(failed()))),
+            Box::new(HttpClientError::Send(HttpSendError::Connect(failed()))),
+        ];
+
+        for err in errors {
+            let mut cur: Option<&dyn Error> = Some(err.as_ref());
+            let mut chain = Vec::new();
+
+            while let Some(err) = cur {
+                chain.push(err.to_string());
+                cur = err.source();
+            }
+
+            for pair in chain.windows(2) {
+                assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
+            }
+        }
     }
 }

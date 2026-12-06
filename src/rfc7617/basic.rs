@@ -18,7 +18,7 @@
 //!
 //! [RFC 7617 §2]: https://www.rfc-editor.org/rfc/rfc7617#section-2
 
-use core::{fmt, str::from_utf8};
+use core::{error::Error, fmt, str::from_utf8};
 
 use alloc::{
     format,
@@ -28,25 +28,33 @@ use alloc::{
 
 use base64_codec::codec::Base64Codec;
 use secrecy::{ExposeSecret, SecretString};
-use thiserror::Error;
 
 /// Failure causes when parsing a `Basic` authorization value.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum HttpAuthBasicError {
     /// The value does not start with the basic scheme prefix.
-    #[error("Missing `Basic ` prefix in Authorization value")]
     MissingPrefix,
     /// The credentials payload holds a byte outside the base64 alphabet, or
     /// data after its padding.
-    #[error("Invalid base64 in Authorization value")]
     InvalidBase64,
     /// The decoded credentials are not valid UTF-8.
-    #[error("Decoded credentials are not valid UTF-8")]
     InvalidUtf8,
     /// The decoded credentials carry no colon separator.
-    #[error("Decoded credentials are missing the `:` separator")]
     MissingColon,
 }
+
+impl fmt::Display for HttpAuthBasicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingPrefix => "Missing `Basic ` prefix in Authorization value",
+            Self::InvalidBase64 => "Invalid base64 in Authorization value",
+            Self::InvalidUtf8 => "Decoded credentials are not valid UTF-8",
+            Self::MissingColon => "Decoded credentials are missing the `:` separator",
+        })
+    }
+}
+
+impl Error for HttpAuthBasicError {}
 
 /// HTTP `Basic` credential pair; `password` is redacted in
 /// [`fmt::Debug`] and zeroed on drop.

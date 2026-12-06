@@ -67,6 +67,8 @@
 //!
 //! [RFC 1945]: https://www.rfc-editor.org/rfc/rfc1945
 
+use core::{error::Error, fmt};
+
 use alloc::string::String;
 
 use httparse::Error as HttparseError;
@@ -76,7 +78,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     rfc9110::{
@@ -90,33 +91,65 @@ use crate::{
 };
 
 /// Failure causes during the HTTP/1.0 send flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Http10SendError {
     /// The stream reached EOF before the response was complete.
-    #[error("HTTP/1.0 send failed: reached unexpected EOF")]
     Eof,
     /// The response head could not be parsed.
-    #[error("HTTP/1.0 send failed: parse response headers: {0}")]
     ParseResponseHeaders(HttparseError),
     /// A content length value is not a valid integer, or two differ.
-    #[error("HTTP/1.0 send failed: invalid content length `{0}`")]
     InvalidContentLength(String),
     /// The response head exceeds [`HttpSendOptions::max_headers_len`].
-    #[error("HTTP/1.0 send failed: response head exceeds {0} bytes")]
     HeadersTooLarge(usize),
     /// The response body exceeds [`HttpSendOptions::max_body_len`].
-    #[error("HTTP/1.0 send failed: response body exceeds {0} bytes")]
     BodyTooLarge(usize),
     /// The server sent too many interim responses.
-    #[error("HTTP/1.0 send failed: more than {0} interim responses")]
     TooManyInterimResponses(usize),
     /// The request cannot be serialised, nothing was written.
-    #[error("HTTP/1.0 send failed: {0}")]
-    InvalidRequest(#[from] HttpRequestError),
+    InvalidRequest(HttpRequestError),
     /// The host failed a read or a write: the stream stands somewhere
     /// inside the exchange, to be closed.
-    #[error("HTTP/1.0 send failed: {0}")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for Http10SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("HTTP/1.0 send failed: reached unexpected EOF"),
+            Self::ParseResponseHeaders(err) => {
+                write!(f, "HTTP/1.0 send failed: parse response headers: {err}")
+            }
+            Self::InvalidContentLength(value) => {
+                write!(f, "HTTP/1.0 send failed: invalid content length `{value}`")
+            }
+            Self::HeadersTooLarge(n) => {
+                write!(f, "HTTP/1.0 send failed: response head exceeds {n} bytes")
+            }
+            Self::BodyTooLarge(n) => {
+                write!(f, "HTTP/1.0 send failed: response body exceeds {n} bytes")
+            }
+            Self::TooManyInterimResponses(n) => {
+                write!(f, "HTTP/1.0 send failed: more than {n} interim responses")
+            }
+            Self::InvalidRequest(_) | Self::Net(_) => f.write_str("HTTP/1.0 send failed"),
+        }
+    }
+}
+
+impl Error for Http10SendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidRequest(err) => Some(err),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<HttpRequestError> for Http10SendError {
+    fn from(err: HttpRequestError) -> Self {
+        Self::InvalidRequest(err)
+    }
 }
 
 impl From<Http11HeadersReadError> for Http10SendError {

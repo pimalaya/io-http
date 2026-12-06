@@ -2,14 +2,13 @@
 //!
 //! [RFC 9110 §9]: https://www.rfc-editor.org/rfc/rfc9110#section-9
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
-use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -18,22 +17,48 @@ use crate::{
 };
 
 /// Failure causes when serialising an [`HttpRequest`].
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HttpRequestError {
     /// The method is not a token.
-    #[error("HTTP serialize request failed: invalid method {0:?}")]
     InvalidMethod(String),
     /// A header name is not a token.
-    #[error("HTTP serialize request failed: invalid header name {0:?}")]
     InvalidHeaderName(String),
     /// The value of the named header holds a CR, a LF or a NUL.
-    #[error("HTTP serialize request failed: invalid value for header `{0}`")]
     InvalidHeaderValue(String),
     /// The request sets a transfer encoding, when its body is always
     /// sent with its content length.
-    #[error("HTTP serialize request failed: transfer encoding not supported")]
     UnsupportedTransferEncoding,
 }
+
+impl fmt::Display for HttpRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMethod(method) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid method {method:?}"
+                )
+            }
+            Self::InvalidHeaderName(name) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid header name {name:?}"
+                )
+            }
+            Self::InvalidHeaderValue(name) => {
+                write!(
+                    f,
+                    "HTTP serialize request failed: invalid value for header `{name}`"
+                )
+            }
+            Self::UnsupportedTransferEncoding => {
+                f.write_str("HTTP serialize request failed: transfer encoding not supported")
+            }
+        }
+    }
+}
+
+impl Error for HttpRequestError {}
 
 /// An outgoing HTTP request.
 #[derive(Clone)]

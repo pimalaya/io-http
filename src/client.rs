@@ -15,10 +15,9 @@
 //!
 //! [`HttpLayer`]: crate::layer::HttpLayer
 
-use core::future::Future;
+use core::{error::Error, fmt, future::Future};
 #[cfg(feature = "std")]
 use core::{
-    fmt,
     pin::{Pin, pin},
     time::Duration,
 };
@@ -36,7 +35,6 @@ use io_free::{
 };
 #[cfg(feature = "std")]
 use pimalaya_stream::net::NetHost;
-use thiserror::Error;
 
 use crate::{
     coroutine::{Http, HttpSendError, HttpSendParams, http_send, http_send_error},
@@ -83,31 +81,82 @@ const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
 const NET: Io<Net> = Io::new();
 
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+///
+/// Every variant but [`Self::StreamingNotChunked`] is transparent: it
+/// shows its inner error's message and hands on its inner error's
+/// source.
+#[derive(Debug)]
 pub enum HttpClientError {
     /// An HTTP/1.0 exchange failed.
-    #[error(transparent)]
-    Http10Send(#[from] Http10SendError),
+    Http10Send(Http10SendError),
     /// An HTTP/1.1 exchange failed.
-    #[error(transparent)]
-    Http11Send(#[from] Http11SendError),
+    Http11Send(Http11SendError),
     /// An exchange of the [`Http`] vocabulary failed.
-    #[error(transparent)]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The streaming response did not use chunked transfer coding.
-    #[error("HTTP streaming requires `Transfer-Encoding: chunked` (got status `{0}`)")]
     StreamingNotChunked(u16),
     /// The Server-Sent Events frame parser failed.
-    #[error(transparent)]
-    SseFrameParser(#[from] SseFrameParserError),
+    SseFrameParser(SseFrameParserError),
     /// The implementor's own transport failed.
     ///
     /// [`HttpClientStd`] answers its network failures to the coroutine,
     /// so they come back in its error; this variant is for failures
     /// outside any coroutine, such as a JNI upcall or a runtime-specific
     /// socket error.
-    #[error(transparent)]
-    Transport(Box<dyn core::error::Error + Send + Sync>),
+    Transport(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for HttpClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http10Send(err) => fmt::Display::fmt(err, f),
+            Self::Http11Send(err) => fmt::Display::fmt(err, f),
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::StreamingNotChunked(status) => write!(
+                f,
+                "HTTP streaming requires `Transfer-Encoding: chunked` (got status `{status}`)"
+            ),
+            Self::SseFrameParser(err) => fmt::Display::fmt(err, f),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for HttpClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Http10Send(err) => err.source(),
+            Self::Http11Send(err) => err.source(),
+            Self::Send(err) => err.source(),
+            Self::StreamingNotChunked(_) => None,
+            Self::SseFrameParser(err) => err.source(),
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+impl From<Http10SendError> for HttpClientError {
+    fn from(err: Http10SendError) -> Self {
+        Self::Http10Send(err)
+    }
+}
+
+impl From<Http11SendError> for HttpClientError {
+    fn from(err: Http11SendError) -> Self {
+        Self::Http11Send(err)
+    }
+}
+
+impl From<HttpSendError> for HttpClientError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<SseFrameParserError> for HttpClientError {
+    fn from(err: SseFrameParserError) -> Self {
+        Self::SseFrameParser(err)
+    }
 }
 
 impl HttpClientError {
@@ -155,6 +204,15 @@ impl HttpClientError {
 /// which replies what the coroutine proposed. The commands below follow
 /// nothing: a redirect comes back as its response ([`HttpRedirect`]).
 ///
+/// A host may resend a safe request: [`HttpLayer`], which
+/// [`HttpClientStd`] runs, sends a GET, a HEAD, an OPTIONS, a TRACE, a
+/// PROPFIND or a REPORT once more on a new connection when a reused one
+/// fails before any byte of the response. It never sends a write again: a
+/// PUT, a PATCH, a POST or a DELETE lost that way is written once and
+/// fails with the network error that lost it, which
+/// [`HttpClientError::http_send_error`] finds. Its first attempt may have
+/// landed, so read the resource again before sending it again.
+///
 /// The trait is not dyn-compatible, because [`run`] is generic.
 ///
 /// [`run`]: Self::run
@@ -189,9 +247,9 @@ pub trait HttpClient {
 /// whose transport is a future.
 ///
 /// Everything [`HttpClient`] documents applies here, the profile stamped
-/// by the host, the read deadline and the redirects included, plus the
-/// `Send` bounds. They are load-bearing rather than defensive: a plain
-/// `async fn` in a trait cannot promise that the future it returns is
+/// by the host, the read deadline, the redirects and the resends included,
+/// plus the `Send` bounds. They are load-bearing rather than defensive: a
+/// plain `async fn` in a trait cannot promise that the future it returns is
 /// `Send`, so anything built from the default bodies would fail to
 /// compile under `tokio::spawn`, which is the first thing a
 /// worker-spawning consumer reaches for. Declaring the return type

@@ -948,9 +948,16 @@ mod tests {
         assert_eq!(sent.body, b"ok");
     }
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("connection reset by peer")]
+    #[derive(Debug)]
     struct Reset;
+
+    impl core::fmt::Display for Reset {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("connection reset by peer")
+        }
+    }
+
+    impl core::error::Error for Reset {}
 
     fn reset() -> NetError {
         NetError::Failed(alloc::sync::Arc::new(Reset))

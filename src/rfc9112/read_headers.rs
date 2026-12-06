@@ -7,6 +7,8 @@
 //!
 //! [RFC 9112 §6]: https://www.rfc-editor.org/rfc/rfc9112#section-6
 
+use core::{error::Error, fmt};
+
 use alloc::{vec, vec::Vec};
 
 use httparse::{EMPTY_HEADER, Error as HttparseError, Response, Status};
@@ -16,7 +18,6 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     rfc1945::version::HTTP_10,
@@ -29,25 +30,58 @@ use crate::{
 };
 
 /// Failure causes during the HTTP/1.X read-headers flow.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Http11HeadersReadError {
     /// The stream reached EOF before the head was complete.
-    #[error("HTTP/1.X read headers failed: reached unexpected EOF before headers were complete")]
     Eof,
     /// The response head could not be parsed.
-    #[error("HTTP/1.X read headers failed: parse response headers: {0}")]
     ParseResponseHeaders(HttparseError),
     /// The response head exceeds the limit given to
     /// [`http11_headers_read`].
-    #[error("HTTP/1.X read headers failed: response head exceeds {0} bytes")]
     TooLarge(usize),
     /// The server sent over [`HTTP11_MAX_INTERIM_RESPONSES`] interim
     /// responses.
-    #[error("HTTP/1.X read headers failed: more than {0} interim responses")]
     TooManyInterimResponses(usize),
     /// The host failed the read.
-    #[error("HTTP/1.X read headers failed: {0}")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for Http11HeadersReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str(
+                "HTTP/1.X read headers failed: reached unexpected EOF before headers were complete",
+            ),
+            Self::ParseResponseHeaders(err) => {
+                write!(
+                    f,
+                    "HTTP/1.X read headers failed: parse response headers: {err}"
+                )
+            }
+            Self::TooLarge(n) => {
+                write!(
+                    f,
+                    "HTTP/1.X read headers failed: response head exceeds {n} bytes"
+                )
+            }
+            Self::TooManyInterimResponses(n) => {
+                write!(
+                    f,
+                    "HTTP/1.X read headers failed: more than {n} interim responses"
+                )
+            }
+            Self::Net(_) => f.write_str("HTTP/1.X read headers failed"),
+        }
+    }
+}
+
+impl Error for Http11HeadersReadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
 }
 
 /// Terminal output of [`http11_headers_read`]; the response body is

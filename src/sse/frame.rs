@@ -5,7 +5,7 @@
 //!
 //! [Server-Sent Events]: https://html.spec.whatwg.org/multipage/server-sent-events.html
 
-use core::{mem, str};
+use core::{error::Error, fmt, mem, str};
 
 use alloc::{
     string::{String, ToString},
@@ -13,7 +13,6 @@ use alloc::{
 };
 
 use log::trace;
-use thiserror::Error;
 
 use crate::{
     rfc9110::chars::{CR, LF},
@@ -30,15 +29,24 @@ pub const SSE_DEFAULT_MAX_EVENT_LEN: usize = 1024 * 1024;
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// Failure causes of the Server-Sent Events frame parser.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SseFrameParserError {
     /// A line exceeds [`SseFrameParser::max_line_len`].
-    #[error("SSE parse frame failed: line exceeds {0} bytes")]
     LineTooLarge(usize),
     /// The data of an event exceeds [`SseFrameParser::max_event_len`].
-    #[error("SSE parse frame failed: event exceeds {0} bytes")]
     EventTooLarge(usize),
 }
+
+impl fmt::Display for SseFrameParserError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LineTooLarge(n) => write!(f, "SSE parse frame failed: line exceeds {n} bytes"),
+            Self::EventTooLarge(n) => write!(f, "SSE parse frame failed: event exceeds {n} bytes"),
+        }
+    }
+}
+
+impl Error for SseFrameParserError {}
 
 /// One dispatched Server-Sent Event. `event` is `None` when the
 /// `event:` field was absent; `data` has the trailing newline stripped.
