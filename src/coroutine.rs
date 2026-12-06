@@ -124,6 +124,23 @@ use crate::{
     rfc9112::send::Http11SendError,
 };
 
+/// The methods whose redirect [`http_redirect_follow`] asks about: the
+/// safe ones, essentially read-only, so that following a redirect never
+/// sends a change of the server's state again elsewhere.
+///
+/// - `GET`, `HEAD`, `OPTIONS`, `TRACE`: RFC 9110 §9.2.1, "Of the request
+///   methods defined by this specification, the GET, HEAD, OPTIONS, and
+///   TRACE methods are defined to be safe."
+/// - `PROPFIND`: RFC 4918 §9.1, "This method is both safe and idempotent".
+/// - `REPORT`: RFC 3253 §3.6, whose postcondition `DAV:no-modification`
+///   reads "The REPORT method MUST NOT have changed the content or dead
+///   properties of any resource"; the method registry of RFC 7237 §3
+///   lists it safe.
+///
+/// Methods are case-sensitive (RFC 9110 §9.1): `propfind` is none of
+/// these.
+const HTTP_SAFE_METHODS: [&str; 6] = ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"];
+
 /// What an exchange sends: the request, the network settings its
 /// connection opens with, and the bound on the response body.
 #[derive(Clone, Debug)]
@@ -352,7 +369,8 @@ pub enum HttpRedirectDecision {
 pub struct HttpRedirectDecideParams {
     /// The status of the redirect: 301, 302, 303, 307 or 308.
     pub status: HttpStatusCode,
-    /// The method of the redirected request: `GET` or `HEAD`.
+    /// The method of the redirected request, a safe one: `GET`, `HEAD`,
+    /// `OPTIONS`, `TRACE`, `PROPFIND` or `REPORT`.
     pub method: String,
     /// The URL of the redirected request.
     pub from: Url,
@@ -382,7 +400,8 @@ impl fmt::Debug for HttpRedirectDecideParams {
 ///
 /// Only a coroutine for which a redirect belongs to the protocol asks it
 /// (a well-known URI, a session or metadata discovery), through
-/// [`http_redirect_follow`], and only for a `GET` or a `HEAD`. The host
+/// [`http_redirect_follow`], and only for a safe method (`GET`, `HEAD`,
+/// `OPTIONS`, `TRACE`, the WebDAV `PROPFIND` and `REPORT`). The host
 /// answers it to decide (a user asked, a list of trusted origins read), or
 /// leaves it to the layer, which replies
 /// [`HttpRedirectDecideParams::proposed`]. Whatever the host answers, the
@@ -528,11 +547,12 @@ pub fn http_redirect_decide<V: Yields<HttpRedirectDecide>>(
 /// next one when `response` is a redirect its host decides to follow,
 /// `None` when `response` is the answer.
 ///
-/// A `GET` or a `HEAD` answered with a redirect (a 301, 302, 303, 307 or
-/// 308 whose location resolves, [`HttpRedirect::from_response`]) asks
+/// A request of a safe method (`GET`, `HEAD`, `OPTIONS`, `TRACE`,
+/// `PROPFIND`, `REPORT`) answered with a redirect (a 301, 302, 303, 307
+/// or 308 whose location resolves, [`HttpRedirect::from_response`]) asks
 /// [`HttpRedirectDecide`], proposing what `proposed` gives for it. Any
-/// other method never asks and never follows, so that a request with a
-/// body is never sent again elsewhere.
+/// other method never asks and never follows, idempotent or not, so that
+/// a request changing the server's state is never sent again elsewhere.
 ///
 /// The next exchange is `sent` to the redirect target, its method and
 /// body kept, its `Host` regenerated from the target, and its
@@ -548,7 +568,7 @@ pub async fn http_redirect_follow<V: Yields<HttpRedirectDecide>>(
     let request = &sent.request;
     let redirect = HttpRedirect::from_response(&request.url, response)?;
 
-    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+    if !HTTP_SAFE_METHODS.contains(&request.method.as_str()) {
         debug!("never follow the redirect of a {} request", request.method);
         return None;
     }
@@ -878,8 +898,85 @@ mod tests {
         assert!(next.is_none());
     }
 
-    /// A request with another method than GET and HEAD never asks, so
-    /// that it is never sent again elsewhere, whatever its redirect.
+    /// A WebDAV discovery is a PROPFIND: its redirect asks, and the next
+    /// exchange keeps its method, body and headers.
+    #[test]
+    fn redirect_follow_on_a_propfind_asks_and_keeps_its_body() {
+        let mut sent = sent("PROPFIND", "https://example.com/.well-known/caldav");
+        sent.request.body = b"<propfind/>".to_vec();
+        let response = redirect(301, "https://dav.example.com/");
+        let proposed = HttpRedirectDecision::Stop;
+        let decision = HttpRedirectDecision::FollowWithoutAuth;
+        let (next, asked) = follow(&sent, &response, proposed, decision);
+
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].method, "PROPFIND");
+        assert!(!asked[0].same_origin);
+
+        let next = next.expect("the host decided to follow");
+        assert_eq!(next.request.method, "PROPFIND");
+        assert_eq!(next.request.url.as_str(), "https://dav.example.com/");
+        assert_eq!(next.request.body, b"<propfind/>");
+        assert_eq!(header(&next, "accept"), Some("*/*"));
+        assert_eq!(header(&next, "authorization"), None);
+    }
+
+    /// Every safe method asks, whatever the redirect status: RFC 9110's
+    /// four and the WebDAV PROPFIND and REPORT.
+    #[test]
+    fn redirect_follow_on_every_safe_method_asks() {
+        let safe = ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"];
+
+        for method in safe {
+            for status in [301, 302, 303, 307, 308] {
+                let sent = sent(method, "http://example.com/a");
+                let response = redirect(status, "/b");
+                let follow_all = HttpRedirectDecision::FollowWithAuth;
+                let (next, asked) = follow(&sent, &response, follow_all, follow_all);
+
+                assert_eq!(asked.len(), 1, "{method} {status} did not ask");
+                assert_eq!(asked[0].method, method);
+                let next = next.expect("the host decided to follow");
+                assert_eq!(next.request.method, method);
+            }
+        }
+    }
+
+    /// A method that is not safe never asks, idempotent or not, so that
+    /// a request changing the server's state is never sent again
+    /// elsewhere. Methods are case-sensitive: a lowercase `propfind` is
+    /// another method.
+    #[test]
+    fn redirect_follow_on_an_unsafe_method_never_asks() {
+        let unsafe_methods = [
+            "PUT",
+            "DELETE",
+            "PATCH",
+            "PROPPATCH",
+            "MKCOL",
+            "COPY",
+            "MOVE",
+            "LOCK",
+            "UNLOCK",
+            "MKCALENDAR",
+            "propfind",
+        ];
+
+        for method in unsafe_methods {
+            for status in [301, 302, 303, 307, 308] {
+                let sent = sent(method, "http://example.com/a");
+                let response = redirect(status, "/b");
+                let follow_all = HttpRedirectDecision::FollowWithAuth;
+                let (next, asked) = follow(&sent, &response, follow_all, follow_all);
+
+                assert!(asked.is_empty(), "{method} {status} asked");
+                assert!(next.is_none(), "{method} {status} followed");
+            }
+        }
+    }
+
+    /// A POST never asks, so that it is never sent again elsewhere,
+    /// whatever its redirect.
     #[test]
     fn redirect_follow_on_a_post_never_asks() {
         for status in [301, 302, 303, 307, 308] {

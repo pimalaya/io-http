@@ -91,8 +91,28 @@ use crate::{
 pub const HTTP_LAYER_PROBE_TIMEOUT: Duration = Duration::ZERO;
 
 /// The methods a request may be sent again with, the server's state the
-/// same after two as after one (RFC 9110 §9.2.2).
-const HTTP_IDEMPOTENT_METHODS: [&str; 6] = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"];
+/// same after two as after one.
+///
+/// - `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`: RFC 9110
+///   §9.2.2, "Of the request methods defined by this specification, PUT,
+///   DELETE, and safe request methods are idempotent."
+/// - `PROPFIND`: RFC 4918 §9.1, "This method is both safe and idempotent".
+/// - `REPORT`: RFC 3253 §3.6, read-only by its postcondition
+///   `DAV:no-modification`, "The REPORT method MUST NOT have changed the
+///   content or dead properties of any resource"; RFC 7237 §3 registers
+///   it safe and idempotent.
+///
+/// The WebDAV writes are left out, though their RFCs state most of them
+/// idempotent (`PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `UNLOCK`, RFC 4918
+/// §9.2, §9.3, §9.8, §9.9 and §9.11; `MKCALENDAR`, RFC 7237 §3): a write
+/// whose first attempt landed answers its resend misleadingly (a 404 to
+/// a DELETE, a 412 to a guarded PUT), and whether to resend writes at
+/// all, `PUT` and `DELETE` included, is an open question. `LOCK` is
+/// neither idempotent nor safe (RFC 4918 §9.10), nor is `PATCH` (RFC
+/// 5789 §2). Methods are case-sensitive (RFC 9110 §9.1).
+const HTTP_IDEMPOTENT_METHODS: [&str; 8] = [
+    "GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "PROPFIND", "REPORT",
+];
 
 /// The connections of an [`http_layer`], and the streams open on them.
 ///
@@ -619,7 +639,7 @@ fn is_lost(err: &Http11SendError) -> bool {
     )
 }
 
-/// Whether `request` may be sent twice (RFC 9110 §9.2.2).
+/// Whether `request` may be sent twice ([`HTTP_IDEMPOTENT_METHODS`]).
 fn is_idempotent(request: &HttpRequest) -> bool {
     HTTP_IDEMPOTENT_METHODS.contains(&request.method.as_str())
 }
@@ -954,6 +974,39 @@ mod tests {
         HttpSendParams::new(request)
     }
 
+    /// A request of `method` to `url`, carrying a small XML body.
+    fn webdav(method: &str, url: &str) -> HttpSendParams {
+        let request = HttpRequest {
+            method: method.into(),
+            ..HttpRequest::get(Url::parse(url).unwrap())
+        };
+
+        HttpSendParams::new(request.body(b"<x/>".to_vec()))
+    }
+
+    /// Sends `method` twice to one origin, the server closing the
+    /// connection as the second goes; gives the second response.
+    fn send_twice_lost(method: &str, retry: &[Step<'_>]) -> Sent {
+        let mut steps = alloc::vec![
+            tcp("example.com"),
+            Step::AnyWrite,
+            Step::Read(OK),
+            alive(),
+            Step::AnyWrite,
+            Step::Read(b""),
+            Step::Close(HANDLE),
+        ];
+        steps.extend_from_slice(retry);
+
+        let inner = pin!(async {
+            http_send(HTTP, webdav(method, "http://example.com/dav/")).await?;
+            http_send(HTTP, webdav(method, "http://example.com/dav/")).await
+        });
+
+        let mut layer = HttpLayer::default();
+        script(http_layer(NET, inner, &mut layer), &steps).output
+    }
+
     /// The probe costs no timer tick: it reads only what already came.
     #[test]
     fn reuse_probe_asks_a_zero_timeout() {
@@ -1126,6 +1179,58 @@ mod tests {
             matches!(sent, Err(HttpSendError::Send(Http11SendError::Eof))),
             "{sent:?}"
         );
+    }
+
+    /// A WebDAV discovery or listing lost in the keep-alive race goes
+    /// again, its body with it.
+    #[test]
+    fn propfind_on_a_lost_reused_connection_is_retried() {
+        let retry = [
+            tcp("example.com"),
+            Step::Write(
+                b"PROPFIND /dav/ HTTP/1.1\r\nhost: example.com\r\ncontent-length: 4\r\n\r\n<x/>",
+            ),
+            Step::Read(OK),
+        ];
+
+        let sent = send_twice_lost("PROPFIND", &retry);
+        assert_eq!(body(&sent), b"ok");
+    }
+
+    /// The safe WebDAV methods go again.
+    #[test]
+    fn webdav_safe_methods_on_a_lost_reused_connection_are_retried() {
+        for method in ["PROPFIND", "REPORT"] {
+            let retry = [tcp("example.com"), Step::AnyWrite, Step::Read(OK)];
+            let sent = send_twice_lost(method, &retry);
+            assert_eq!(body(&sent), b"ok", "{method}");
+        }
+    }
+
+    /// The WebDAV writes, idempotent or not, wait on the open question of
+    /// resending writes; LOCK and PATCH are not idempotent; methods are
+    /// case-sensitive. None is sent twice.
+    #[test]
+    fn methods_left_out_on_a_lost_reused_connection_are_not_retried() {
+        let left_out = [
+            "PROPPATCH",
+            "MKCOL",
+            "COPY",
+            "MOVE",
+            "LOCK",
+            "UNLOCK",
+            "MKCALENDAR",
+            "PATCH",
+            "propfind",
+        ];
+
+        for method in left_out {
+            let sent = send_twice_lost(method, &[]);
+            assert!(
+                matches!(sent, Err(HttpSendError::Send(Http11SendError::Eof))),
+                "{method}: {sent:?}"
+            );
+        }
     }
 
     /// Once a byte of the response came, the server took the request: it
