@@ -6,16 +6,19 @@
 //!
 //! [`HttpLayer`] keeps one connection per origin (scheme, host, port and
 //! [`NetProfile`]), reused while the server keeps it alive and reopened
-//! once the server closed it or refused reuse. A request with an
-//! idempotent method, lost with a reused connection before any byte of
-//! its response came, goes again once on a new connection. An exchange
-//! dropped mid-way leaves its connection to the layer, which closes it at
-//! the next call. The endpoint comes from the request URL: TCP for
-//! `http`, TLS offering [`HttpLayer::alpn`] for `https`. Each exchange
-//! speaks HTTP/1.1 ([`http11_send`]), its body moved out of the host's
-//! read buffer as it is read. A redirect comes back as its 3xx response,
-//! never followed, and a redirect a coroutine asks to decide
-//! ([`HttpRedirectDecide`]) gets what the coroutine proposed.
+//! once the server closed it or refused reuse. A request with a safe
+//! method (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PROPFIND`, `REPORT`), lost
+//! with a reused connection before any byte of its response came, goes
+//! again once on a new connection; a write lost so, `PUT` and `DELETE`
+//! included, fails with its network error, since its first attempt may
+//! have landed. An exchange dropped mid-way leaves its connection to the
+//! layer, which closes it at the next call. The endpoint comes from the
+//! request URL: TCP for `http`, TLS offering [`HttpLayer::alpn`] for
+//! `https`. Each exchange speaks HTTP/1.1 ([`http11_send`]), its body
+//! moved out of the host's read buffer as it is read. A redirect comes
+//! back as its 3xx response, never followed, and a redirect a coroutine
+//! asks to decide ([`HttpRedirectDecide`]) gets what the coroutine
+//! proposed.
 //!
 //! [`HttpRedirectDecide`]: crate::coroutine::HttpRedirectDecide
 //! [`http11_send`]: crate::rfc9112::send::http11_send
@@ -72,7 +75,8 @@ use url::{Host, Url};
 
 use crate::{
     coroutine::{
-        Http, HttpOutput, HttpSendError, HttpSendParams, HttpStream, HttpStreamHead, HttpYield,
+        HTTP_SAFE_METHODS, Http, HttpOutput, HttpSendError, HttpSendParams, HttpStream,
+        HttpStreamHead, HttpYield,
     },
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpSendOptions},
     rfc9112::{
@@ -89,30 +93,6 @@ use crate::{
 /// A read finding nothing finds the connection alive; the end of the
 /// stream or a byte finds it closed or broken, to be reopened.
 pub const HTTP_LAYER_PROBE_TIMEOUT: Duration = Duration::ZERO;
-
-/// The methods a request may be sent again with, the server's state the
-/// same after two as after one.
-///
-/// - `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`: RFC 9110
-///   §9.2.2, "Of the request methods defined by this specification, PUT,
-///   DELETE, and safe request methods are idempotent."
-/// - `PROPFIND`: RFC 4918 §9.1, "This method is both safe and idempotent".
-/// - `REPORT`: RFC 3253 §3.6, read-only by its postcondition
-///   `DAV:no-modification`, "The REPORT method MUST NOT have changed the
-///   content or dead properties of any resource"; RFC 7237 §3 registers
-///   it safe and idempotent.
-///
-/// The WebDAV writes are left out, though their RFCs state most of them
-/// idempotent (`PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `UNLOCK`, RFC 4918
-/// §9.2, §9.3, §9.8, §9.9 and §9.11; `MKCALENDAR`, RFC 7237 §3): a write
-/// whose first attempt landed answers its resend misleadingly (a 404 to
-/// a DELETE, a 412 to a guarded PUT), and whether to resend writes at
-/// all, `PUT` and `DELETE` included, is an open question. `LOCK` is
-/// neither idempotent nor safe (RFC 4918 §9.10), nor is `PATCH` (RFC
-/// 5789 §2). Methods are case-sensitive (RFC 9110 §9.1).
-const HTTP_IDEMPOTENT_METHODS: [&str; 8] = [
-    "GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "PROPFIND", "REPORT",
-];
 
 /// The connections of an [`http_layer`], and the streams open on them.
 ///
@@ -132,8 +112,9 @@ pub struct HttpLayer {
     /// it: `true` by default.
     ///
     /// A host whose reads cannot time out turns it off. The layer then
-    /// finds a closed connection by the request it sends on it, and sends
-    /// an idempotent one again on a new connection.
+    /// finds a closed connection by the request it sends on it: it sends
+    /// a request of a safe method again on a new connection, while a write
+    /// fails with its network error.
     pub probe: bool,
     /// The connections kept alive, at most one per origin.
     idle: Vec<HttpConnection>,
@@ -345,8 +326,10 @@ impl HttpLayer {
     /// A request lost with a reused connection before any byte of its
     /// response came (the write failed, or the first read met the end of
     /// the stream or a reset) is sent again once, on a new connection,
-    /// when its method is idempotent: the server closing an idle
-    /// connection as the request went, it never saw it.
+    /// when its method is safe ([`is_safe`]): the server closing an idle
+    /// connection as the request went, it most likely never saw it, and a
+    /// safe request seen twice changes nothing. Any other request fails
+    /// with the error that lost it.
     async fn exchange<V: NetIo>(
         &mut self,
         io: Io<V>,
@@ -371,7 +354,7 @@ impl HttpLayer {
 
                     return Ok((response, open));
                 }
-                Err(err) if reused && !seen && is_lost(&err) && is_idempotent(&request) => {
+                Err(err) if reused && !seen && is_lost(&err) && is_safe(&request) => {
                     debug!("connection to {} lost, send again", connection.origin.host);
                     trace!("{err}");
 
@@ -639,9 +622,16 @@ fn is_lost(err: &Http11SendError) -> bool {
     )
 }
 
-/// Whether `request` may be sent twice ([`HTTP_IDEMPOTENT_METHODS`]).
-fn is_idempotent(request: &HttpRequest) -> bool {
-    HTTP_IDEMPOTENT_METHODS.contains(&request.method.as_str())
+/// Whether `request` may be sent twice: its method is safe
+/// ([`HTTP_SAFE_METHODS`]).
+///
+/// A write is never sent twice, idempotent or not (`PUT`, `DELETE`, RFC
+/// 9110 §9.2.2; the WebDAV writes, RFC 4918 §9): its first attempt may
+/// have landed, and its resend would answer misleadingly (a 404 to a
+/// landed `DELETE`, a 412 to a landed guarded `PUT`). It fails with its
+/// network error instead, for its caller to decide knowing what happened.
+fn is_safe(request: &HttpRequest) -> bool {
+    HTTP_SAFE_METHODS.contains(&request.method.as_str())
 }
 
 #[cfg(test)]
@@ -653,11 +643,12 @@ mod tests {
     use crate::{
         coroutine::{
             HttpRedirectDecideParams, HttpRedirectDecision, http_redirect_decide,
-            http_redirect_follow, http_send, http_stream_close, http_stream_open, http_stream_read,
+            http_redirect_follow, http_send, http_send_error, http_stream_close, http_stream_open,
+            http_stream_read,
         },
         layer::*,
         rfc9110::status::HttpStatusCode,
-        script::{HANDLE, Step, script},
+        script::{HANDLE, Run, Step, script},
     };
 
     const HTTP: Io<Http> = Io::new();
@@ -987,15 +978,17 @@ mod tests {
     /// Sends `method` twice to one origin, the server closing the
     /// connection as the second goes; gives the second response.
     fn send_twice_lost(method: &str, retry: &[Step<'_>]) -> Sent {
-        let mut steps = alloc::vec![
-            tcp("example.com"),
-            Step::AnyWrite,
-            Step::Read(OK),
-            alive(),
-            Step::AnyWrite,
-            Step::Read(b""),
-            Step::Close(HANDLE),
-        ];
+        let lost = [Step::AnyWrite, Step::Read(b"")];
+        send_twice_lost_by(method, &lost, retry).output
+    }
+
+    /// Sends `method` twice to one origin, the connection reused by the
+    /// second lost as `lost` tells (its write and first read); gives the
+    /// second response and what was written.
+    fn send_twice_lost_by(method: &str, lost: &[Step<'_>], retry: &[Step<'_>]) -> Run<Sent> {
+        let mut steps = alloc::vec![tcp("example.com"), Step::AnyWrite, Step::Read(OK), alive()];
+        steps.extend_from_slice(lost);
+        steps.push(Step::Close(HANDLE));
         steps.extend_from_slice(retry);
 
         let inner = pin!(async {
@@ -1004,7 +997,7 @@ mod tests {
         });
 
         let mut layer = HttpLayer::default();
-        script(http_layer(NET, inner, &mut layer), &steps).output
+        script(http_layer(NET, inner, &mut layer), &steps)
     }
 
     /// The probe costs no timer tick: it reads only what already came.
@@ -1207,9 +1200,89 @@ mod tests {
         }
     }
 
-    /// The WebDAV writes, idempotent or not, wait on the open question of
-    /// resending writes; LOCK and PATCH are not idempotent; methods are
-    /// case-sensitive. None is sent twice.
+    /// Every safe method goes again, the methods of RFC 9110 and the
+    /// WebDAV ones. The responses carry no body, a response to a HEAD
+    /// having none whatever its head says.
+    #[test]
+    fn every_safe_method_on_a_lost_reused_connection_is_retried() {
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+
+        for method in ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"] {
+            let steps = [
+                tcp("example.com"),
+                Step::AnyWrite,
+                Step::Read(no_content),
+                alive(),
+                Step::AnyWrite,
+                Step::Read(b""),
+                Step::Close(HANDLE),
+                tcp("example.com"),
+                Step::AnyWrite,
+                Step::Read(no_content),
+            ];
+
+            let inner = pin!(async {
+                http_send(HTTP, webdav(method, "http://example.com/dav/")).await?;
+                http_send(HTTP, webdav(method, "http://example.com/dav/")).await
+            });
+
+            let mut layer = HttpLayer::default();
+            let sent = script(http_layer(NET, inner, &mut layer), &steps).output;
+            assert!(
+                matches!(&sent, Ok(response) if *response.status == 204),
+                "{method}: {sent:?}"
+            );
+        }
+    }
+
+    /// A PUT or a DELETE whose first attempt may have landed is never
+    /// sent again: it fails with the error that lost it, which
+    /// `http_send_error` finds, its request written once.
+    #[test]
+    fn put_and_delete_on_a_lost_reused_connection_fail_with_the_network_error() {
+        let eof = Step::Read(b"");
+        let reset = Step::Fail(reset());
+
+        let losses = [
+            (
+                "end of the stream",
+                alloc::vec![Step::AnyWrite, eof],
+                true,
+                2,
+            ),
+            (
+                "reset at the read",
+                alloc::vec![Step::AnyWrite, reset.clone()],
+                false,
+                2,
+            ),
+            ("reset at the write", alloc::vec![reset], false, 1),
+        ];
+
+        for method in ["PUT", "DELETE"] {
+            let line = alloc::format!("{method} /dav/ HTTP/1.1\r\n");
+            let line = line.as_bytes();
+
+            for (loss, lost, eof, written) in &losses {
+                let run = send_twice_lost_by(method, lost, &[]);
+                let err = run.output.as_ref().unwrap_err();
+
+                let found = match err {
+                    HttpSendError::Send(Http11SendError::Eof) => *eof,
+                    HttpSendError::Net(NetError::Failed(_)) => !eof,
+                    _ => false,
+                };
+                assert!(found, "{method}, {loss}: {err:?}");
+                assert!(http_send_error(err).is_some(), "{method}, {loss}");
+
+                let writes = run.written.windows(line.len()).filter(|w| *w == line);
+                assert_eq!(writes.count(), *written, "{method}, {loss}");
+            }
+        }
+    }
+
+    /// The WebDAV writes, idempotent or not, are writes; LOCK and PATCH
+    /// are not idempotent; methods are case-sensitive. None is sent twice.
     #[test]
     fn methods_left_out_on_a_lost_reused_connection_are_not_retried() {
         let left_out = [

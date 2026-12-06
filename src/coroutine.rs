@@ -124,9 +124,10 @@ use crate::{
     rfc9112::send::Http11SendError,
 };
 
-/// The methods whose redirect [`http_redirect_follow`] asks about: the
-/// safe ones, essentially read-only, so that following a redirect never
-/// sends a change of the server's state again elsewhere.
+/// The safe methods, essentially read-only: the only ones sent twice,
+/// whether [`http_redirect_follow`] asks about their redirect or the
+/// layer sends again a request lost with a reused connection, so that a
+/// change of the server's state is never sent again.
 ///
 /// - `GET`, `HEAD`, `OPTIONS`, `TRACE`: RFC 9110 §9.2.1, "Of the request
 ///   methods defined by this specification, the GET, HEAD, OPTIONS, and
@@ -139,7 +140,8 @@ use crate::{
 ///
 /// Methods are case-sensitive (RFC 9110 §9.1): `propfind` is none of
 /// these.
-const HTTP_SAFE_METHODS: [&str; 6] = ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"];
+pub(crate) const HTTP_SAFE_METHODS: [&str; 6] =
+    ["GET", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "REPORT"];
 
 /// What an exchange sends: the request, the network settings its
 /// connection opens with, and the bound on the response body.
