@@ -28,6 +28,7 @@ This library is composed of 3 feature-gated layers:
 - **Bounded responses**: heads, bodies, chunks, event stream lines and events capped by configurable limits.
 - **Streaming**: bodies and server-sent events consumed piece by piece as they arrive, never held whole.
 - **Authentication**: basic and bearer authorization values, credentials redacted from logs.
+- **Query parameters**: a parameter struct flattened into URL query pairs through serde, refused when it cannot be (`serde` feature).
 - **Std client**: blocking client on pimalaya-stream, with TLS via the provider the application enables there (Rustls with ring or aws-lc, or Native TLS).
 
 > [!TIP]

@@ -32,7 +32,9 @@
 //! bearer and basic authorization header helpers, with secrets
 //! redacted from debug output; [`rfc8615`] probes a well-known URI and
 //! tells where it was redirected; [`rfc3986`] builds a URL from path
-//! segments, each encoded on its own and dot segments refused.
+//! segments, each encoded on its own and dot segments refused, and
+//! behind the `serde` feature flattens a parameter struct into the
+//! pairs of a query, failing on a value it cannot flatten.
 //!
 //! ## Two levels of requests
 //!
