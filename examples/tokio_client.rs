@@ -16,7 +16,7 @@
 use std::{env, error::Error, io, pin::pin, sync::Arc};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{
         Handle, Net, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetRead,
@@ -157,7 +157,7 @@ impl HttpClientAsync for HttpClientTokio {
     {
         async move {
             let coroutine = pin!(coroutine);
-            let mut pump = Pump::<Http, F, _>::new(coroutine, ReadBuffer::new(1, 1));
+            let mut pump = Pump::<Http, F, _>::new(coroutine, ReadBufferNone::default());
 
             let output = loop {
                 match pump.resume() {

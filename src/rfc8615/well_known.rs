@@ -190,7 +190,7 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::ReadBufferNone,
         net::{Net, NetEndpoint},
         pump::{Pump, PumpState},
     };
@@ -339,7 +339,7 @@ mod tests {
         decision: HttpRedirectDecision,
         asked: &mut Vec<HttpRedirectDecideParams>,
     ) -> F::Output {
-        let mut pump = Pump::<Http, _, _>::new(inner, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Http, _, _>::new(inner, ReadBufferNone::default());
 
         loop {
             match pump.resume() {

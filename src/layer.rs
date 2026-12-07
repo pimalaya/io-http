@@ -65,7 +65,7 @@ use alloc::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBufferNone,
     io::Io,
     net::{Handle, NetEndpoint, NetError, NetIo, NetProfile},
     pump::{Pump, PumpState},
@@ -180,7 +180,7 @@ where
     V: NetIo,
     F: Future + ?Sized,
 {
-    let mut pump = Pump::<Http, _, _>::new(inner, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(inner, ReadBufferNone::default());
 
     loop {
         match pump.resume() {

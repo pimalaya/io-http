@@ -29,7 +29,7 @@ use alloc::{string::String, vec, vec::Vec};
 use io_free::io::Io;
 #[cfg(feature = "std")]
 use io_free::{
-    buffer::{ReadBuffer, ReadBuffers},
+    buffer::{ReadBufferNone, ReadBuffers},
     net::Net,
     pump::{Pump, PumpState},
 };
@@ -495,7 +495,7 @@ impl HttpClientStd {
             read_timeout,
         } = self;
 
-        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
         loop {
             match pump.resume() {

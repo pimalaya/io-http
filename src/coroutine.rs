@@ -46,7 +46,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -77,7 +77,8 @@
 //! let url = Url::parse("https://example.com/").unwrap();
 //! let params = HttpSendParams::new(HttpRequest::get(url));
 //! let coroutine = pin!(http_send(Io::<Http>::new(), params));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let mut pump =
+//!     Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 //!
 //! let response = loop {
 //!     match pump.resume() {
@@ -652,7 +653,7 @@ mod tests {
     use alloc::sync::Arc;
 
     use io_free::{
-        buffer::ReadBuffer,
+        buffer::ReadBufferNone,
         pump::{Pump, PumpState},
     };
     use url::Url;
@@ -697,7 +698,7 @@ mod tests {
 
     /// A layer passing every request of `inner` down to [`Outer`].
     async fn relay<F: Future + ?Sized>(inner: Pin<&mut F>) -> F::Output {
-        let mut pump = Pump::<Http, _, _>::new(inner, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Http, _, _>::new(inner, ReadBufferNone::default());
 
         loop {
             match pump.resume() {
@@ -723,7 +724,7 @@ mod tests {
         });
 
         let coroutine = pin!(relay(inner));
-        let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Outer, _, _>::new(coroutine, ReadBufferNone::default());
 
         let (sent, head, piece, closed, decided) = loop {
             match pump.resume() {
@@ -776,7 +777,7 @@ mod tests {
     #[test]
     fn a_host_fails_an_exchange_with_its_own_error() {
         let coroutine = pin!(http_send(Io::<Http>::new(), params()));
-        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
         let sent = loop {
             match pump.resume() {
@@ -863,7 +864,7 @@ mod tests {
     ) -> (Option<HttpSendParams>, Vec<HttpRedirectDecideParams>) {
         let io = Io::<Http>::new();
         let coroutine = pin!(http_redirect_follow(io, sent, response, |_| proposed));
-        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
         let mut asked = Vec::new();
 
         loop {
