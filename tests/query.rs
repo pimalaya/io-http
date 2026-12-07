@@ -1,3 +1,5 @@
+//! # Query serializer
+//!
 //! Tests for the query serializer of RFC 3986: what reaches the URL,
 //! and what is refused.
 

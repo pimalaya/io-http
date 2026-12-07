@@ -1,3 +1,5 @@
+//! # Chunked body
+//!
 //! I/O-free coroutine decoding a `Transfer-Encoding: chunked` body
 //! ([RFC 9112 §7.1]) into a single buffer. For incremental consumption
 //! use [`crate::rfc9112::chunk_stream::Http11ChunksReadStream`].
@@ -21,11 +23,11 @@ use io_free::{
     vocab::Yields,
 };
 use log::{debug, trace};
+use memchr::{memchr, memmem};
 
 use crate::{
     rfc9110::{chars::CRLF, send::HTTP_DEFAULT_MAX_BODY_LEN},
     rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN,
-    scan::{crlf_position, position},
 };
 
 /// Maximum size in bytes of a chunk size line, extensions included
@@ -268,7 +270,7 @@ impl ChunkDecoder {
             State::ChunkSize => {
                 let line_window = rest.len().min(HTTP11_MAX_CHUNK_LINE_LEN + CRLF.len());
 
-                let Some(crlf) = crlf_position(&rest[..line_window]) else {
+                let Some(crlf) = memmem::find(&rest[..line_window], &CRLF) else {
                     if line_window == HTTP11_MAX_CHUNK_LINE_LEN + CRLF.len() {
                         let limit = HTTP11_MAX_CHUNK_LINE_LEN;
                         return Err(Http11ChunksReadError::ChunkLineTooLarge(limit));
@@ -277,7 +279,7 @@ impl ChunkDecoder {
                     return more();
                 };
 
-                let ext = match position(&rest[..crlf], |b| b == b';') {
+                let ext = match memchr(b';', &rest[..crlf]) {
                     None => crlf,
                     Some(ext) => {
                         let exts = String::from_utf8_lossy(rest[ext..crlf].trim_ascii());
@@ -333,7 +335,7 @@ impl ChunkDecoder {
                 let room = room.saturating_add(CRLF.len());
                 let line_window = rest.len().min(room);
 
-                let Some(crlf) = crlf_position(&rest[..line_window]) else {
+                let Some(crlf) = memmem::find(&rest[..line_window], &CRLF) else {
                     if line_window == room {
                         let limit = max_trailers_len;
                         return Err(Http11ChunksReadError::TrailersTooLarge(limit));
@@ -354,138 +356,5 @@ impl ChunkDecoder {
             }
             State::End => Ok(ChunkStep::Done(0)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::net::Net;
-
-    use crate::{
-        rfc9112::chunk::*,
-        script::{HANDLE, Run, Step, exchange, exchange_fixed, script},
-    };
-
-    const IO: Io<Net> = Io::new();
-
-    fn read(
-        encoded: &[u8],
-        opts: Http11ChunksReadOptions,
-    ) -> Run<Result<Vec<u8>, Http11ChunksReadError>> {
-        exchange(http11_chunks_read(IO, HANDLE, opts), &[encoded])
-    }
-
-    fn read_ok(encoded: &[u8]) -> Vec<u8> {
-        read(encoded, Http11ChunksReadOptions::default())
-            .output
-            .unwrap()
-    }
-
-    fn read_err(encoded: &[u8], opts: Http11ChunksReadOptions) -> Http11ChunksReadError {
-        read(encoded, opts).output.unwrap_err()
-    }
-
-    #[test]
-    fn single_chunk() {
-        let run = read(
-            b"5\r\nhello\r\n0\r\n\r\n",
-            Http11ChunksReadOptions::default(),
-        );
-        assert_eq!(run.output.unwrap(), b"hello");
-        assert_eq!(run.unread, b"");
-    }
-
-    #[test]
-    fn empty_body() {
-        assert!(read_ok(b"0\r\n\r\n").is_empty());
-    }
-
-    #[test]
-    fn ignored_extension() {
-        assert_eq!(read_ok(b"5;ext\r\nHello\r\n0\r\n\r\n"), b"Hello");
-    }
-
-    #[test]
-    fn invalid_chunk_size() {
-        let err = read_err(b":\r\n0\r\n\r\n", Http11ChunksReadOptions::default());
-        let Http11ChunksReadError::InvalidChunkSize(s) = err else {
-            panic!("expected InvalidChunkSize, got {err:?}");
-        };
-        assert_eq!(s, ":");
-    }
-
-    #[test]
-    fn signed_chunk_size_errors() {
-        let err = read_err(
-            b"+5\r\nhello\r\n0\r\n\r\n",
-            Http11ChunksReadOptions::default(),
-        );
-        assert!(matches!(err, Http11ChunksReadError::InvalidChunkSize(_)));
-    }
-
-    #[test]
-    fn max_usize_chunk_size_errors() {
-        let opts = Http11ChunksReadOptions {
-            max_body_len: usize::MAX,
-            ..Http11ChunksReadOptions::default()
-        };
-        let err = read_err(b"FFFFFFFFFFFFFFFF\r\n", opts);
-        assert!(matches!(err, Http11ChunksReadError::BodyTooLarge(_)));
-    }
-
-    #[test]
-    fn chunk_over_body_limit_errors() {
-        let opts = Http11ChunksReadOptions {
-            max_body_len: 8,
-            ..Http11ChunksReadOptions::default()
-        };
-        let err = read_err(b"5\r\nhello\r\n4\r\n", opts);
-        assert!(matches!(err, Http11ChunksReadError::BodyTooLarge(8)));
-    }
-
-    #[test]
-    fn chunk_line_over_limit_errors() {
-        let line = [b'0'; HTTP11_MAX_CHUNK_LINE_LEN + 2];
-        let err = read_err(&line, Http11ChunksReadOptions::default());
-        assert!(matches!(err, Http11ChunksReadError::ChunkLineTooLarge(_)));
-    }
-
-    #[test]
-    fn incomplete_chunk_size_then_resume() {
-        let steps = [Step::Read(b"5\r"), Step::Read(b"\nHello\r\n0\r\n\r\n")];
-        let opts = Http11ChunksReadOptions::default();
-        let run = script(http11_chunks_read(IO, HANDLE, opts), &steps);
-        assert_eq!(run.output.unwrap(), b"Hello");
-    }
-
-    #[test]
-    fn incomplete_chunk_data_then_resume() {
-        let steps = [Step::Read(b"5\r\nHell"), Step::Read(b"o\r\n0\r\n\r\n")];
-        let opts = Http11ChunksReadOptions::default();
-        let run = script(http11_chunks_read(IO, HANDLE, opts), &steps);
-        assert_eq!(run.output.unwrap(), b"Hello");
-    }
-
-    #[test]
-    fn wiki_ru_multi_chunk() {
-        let encoded = "9\r\nchunk 1, \r\n7\r\nchunk 2\r\n0\r\n\r\n";
-        assert_eq!(read_ok(encoded.as_bytes()), b"chunk 1, chunk 2");
-    }
-
-    #[test]
-    fn github_frewsxcv_test_vector() {
-        let encoded = "3\r\nhel\r\nb\r\nlo world!!!\r\n0\r\n\r\n";
-        assert_eq!(read_ok(encoded.as_bytes()), b"hello world!!!");
-    }
-
-    /// A chunk as large as a host buffer that never grows completes: no
-    /// more than its last byte and the CR wait unread.
-    #[test]
-    fn chunk_as_large_as_a_fixed_buffer_completes() {
-        let reads: [&[u8]; 3] = [b"8\r\n", b"01234567", b"\r\n0\r\n\r\n"];
-        let opts = Http11ChunksReadOptions::default();
-        let run = exchange_fixed(http11_chunks_read(IO, HANDLE, opts), &reads, 8);
-        assert_eq!(run.output.unwrap(), b"01234567");
-        assert_eq!(run.unread, b"");
     }
 }

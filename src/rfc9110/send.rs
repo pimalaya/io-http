@@ -1,3 +1,5 @@
+//! # Exchange options and output
+//!
 //! Shared options and output of the HTTP/1.0 and HTTP/1.1 exchanges.
 //!
 //! Both [`http10_send`] and [`http11_send`] take [`HttpSendOptions`] and
@@ -94,11 +96,6 @@ impl HttpRedirect {
     }
 }
 
-/// Whether `a` and `b` share their scheme, host and port.
-pub(crate) fn http_same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme() && a.host() == b.host() && a.port() == b.port()
-}
-
 impl fmt::Debug for HttpRedirect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRedirect")
@@ -108,32 +105,7 @@ impl fmt::Debug for HttpRedirect {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::{format, vec, vec::Vec};
-
-    use url::Url;
-
-    use crate::rfc9110::{send::*, status::HttpStatusCode};
-
-    /// A redirect to a URL holding a password and a token prints neither.
-    #[test]
-    fn debug_redacts_the_redirect_userinfo_and_query() {
-        let location = "https://alice:hunter2@other.example.com/x?token=s3cr3t";
-        let response = HttpResponse {
-            status: HttpStatusCode(302),
-            version: "HTTP/1.1".into(),
-            headers: vec![("Location".into(), location.into())],
-            body: Vec::new(),
-        };
-
-        let request_url = Url::parse("https://example.com/").unwrap();
-        let redirect = HttpRedirect::from_response(&request_url, &response).unwrap();
-        assert_eq!(redirect.url.as_str(), location);
-
-        let debug = format!("{redirect:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains("other.example.com/x"), "{debug}");
-    }
+/// Whether `a` and `b` share their scheme, host and port.
+pub(crate) fn http_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host() == b.host() && a.port() == b.port()
 }

@@ -1,3 +1,5 @@
+//! # URL redaction
+//!
 //! URLs shown in log lines and error messages, their secrets redacted
 //! ([RFC 3986 §3.2.1], [§3.4]).
 //!
@@ -125,43 +127,11 @@ fn path_query_fmt(f: &mut fmt::Formatter<'_>, path: &str, query: Option<&str>) -
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        format,
-        string::{String, ToString},
-    };
+    use alloc::format;
 
     use url::Url;
 
     use crate::rfc3986::redact::*;
-
-    const SECRETS: [&str; 4] = ["alice", "hunter2", "s3cr3t", "frag"];
-
-    fn shown(reference: &str) -> (String, String) {
-        let log = HttpUrlLog(reference);
-        (log.to_string(), format!("{log:?}"))
-    }
-
-    #[test]
-    fn userinfo_query_values_and_fragment_redacted() {
-        let url = "https://alice:hunter2@example.com:8443/a/b?token=s3cr3t&page=2&bare#frag";
-        let (display, debug) = shown(url);
-
-        let expected = "https://[REDACTED]@example.com:8443/a/b\
-                        ?token=[REDACTED]&page=[REDACTED]&[REDACTED]";
-        assert_eq!(display, expected);
-        assert_eq!(debug, format!("\"{expected}\""));
-
-        for secret in SECRETS {
-            assert!(!display.contains(secret), "{secret} in {display}");
-        }
-    }
-
-    #[test]
-    fn url_without_secrets_kept() {
-        let (display, debug) = shown("http://example.com/a/b");
-        assert_eq!(display, "http://example.com/a/b");
-        assert_eq!(debug, "\"http://example.com/a/b\"");
-    }
 
     #[test]
     fn same_as_the_parsed_url_debug() {
@@ -172,27 +142,5 @@ mod tests {
             format!("{:?}", HttpUrlLog(url)),
             format!("{:?}", UrlDebug(&parsed))
         );
-    }
-
-    #[test]
-    fn path_reference_keeps_its_path() {
-        let (display, debug) = shown("/x?token=s3cr3t#frag");
-        assert_eq!(display, "/x?token=[REDACTED]");
-        assert_eq!(debug, "\"/x?token=[REDACTED]\"");
-    }
-
-    #[test]
-    fn other_references_redacted_whole() {
-        for reference in ["//alice:hunter2@example.com/x", "x?token=s3cr3t", "hunter2"] {
-            let (display, debug) = shown(reference);
-            assert_eq!(display, "[REDACTED]");
-            assert_eq!(debug, "\"[REDACTED]\"");
-        }
-    }
-
-    #[test]
-    fn control_characters_of_a_reference_escaped() {
-        let (display, _) = shown("/x\r\nforged\"line?a\nb=c");
-        assert_eq!(display, "/x\\r\\nforged\\\"line?a\\nb=[REDACTED]");
     }
 }

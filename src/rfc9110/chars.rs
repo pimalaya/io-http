@@ -1,3 +1,5 @@
+//! # Wire characters
+//!
 //! Wire-format character constants used by HTTP message parsers.
 
 /// Carriage return.

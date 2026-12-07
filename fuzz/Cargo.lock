@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#45a7cce00721c6bb0670a8a009aa20c6e9727c3c"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#840cad1d32474b0dc03031ea3513a40468492d3c"
 
 [[package]]
 name = "io-http"
@@ -209,6 +209,7 @@ dependencies = [
  "httparse",
  "io-free",
  "log",
+ "memchr",
  "secrecy",
  "url",
 ]
@@ -261,6 +262,12 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "percent-encoding"

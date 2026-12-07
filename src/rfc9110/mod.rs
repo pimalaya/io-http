@@ -1,3 +1,5 @@
+//! # HTTP semantics
+//!
 //! HTTP semantics ([RFC 9110]).
 //!
 //! Version-agnostic types shared by every HTTP wire-format module: methods,

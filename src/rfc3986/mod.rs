@@ -1,3 +1,5 @@
+//! # URIs
+//!
 //! Uniform Resource Identifiers ([RFC 3986]).
 //!
 //! Builds the URL of a resource from path segments, so that an

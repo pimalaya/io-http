@@ -1,3 +1,5 @@
+//! # Bearer token
+//!
 //! OAuth 2.0 Bearer token usage: tokens are transmitted as-is in the
 //! `Authorization` request header ([RFC 6750 §2.1]).
 //!
@@ -91,58 +93,3 @@ impl PartialEq for HttpAuthBearer {
 }
 
 impl Eq for HttpAuthBearer {}
-
-#[cfg(test)]
-mod tests {
-    use alloc::format;
-
-    use secrecy::ExposeSecret;
-
-    use crate::rfc6750::bearer::*;
-
-    #[test]
-    fn to_authorization_rfc_example() {
-        let token = HttpAuthBearer::new("mF_9.B5f-4.1JqM");
-        assert_eq!(token.to_authorization(), "Bearer mF_9.B5f-4.1JqM");
-    }
-
-    #[test]
-    fn to_authorization_has_bearer_prefix() {
-        let token = HttpAuthBearer::new("sometoken");
-        assert!(token.to_authorization().starts_with("Bearer "));
-    }
-
-    #[test]
-    fn from_authorization_roundtrip() {
-        let original = HttpAuthBearer::new("eyJhbGciOiJSUzI1NiJ9.example");
-        let header = original.to_authorization();
-        let parsed = HttpAuthBearer::from_authorization(&header).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn from_authorization_missing_prefix() {
-        assert!(matches!(
-            HttpAuthBearer::from_authorization("Basic dXNlcjpwYXNz"),
-            Err(HttpAuthBearerError::MissingPrefix)
-        ));
-    }
-
-    #[test]
-    fn from_authorization_jwt_shaped_token() {
-        let value = "Bearer header.payload.signature";
-        let token = HttpAuthBearer::from_authorization(value).unwrap();
-        assert_eq!(token.expose_secret(), "header.payload.signature");
-    }
-
-    #[test]
-    fn debug_redacts_token() {
-        let token = HttpAuthBearer::new("super-secret-token");
-        let debug = format!("{token:?}");
-        assert!(
-            !debug.contains("super-secret-token"),
-            "token must not appear in debug"
-        );
-        assert!(debug.contains("[REDACTED]"));
-    }
-}

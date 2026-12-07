@@ -1,3 +1,5 @@
+//! # HTTP/1.1 over tokio
+//!
 //! HTTP/1.1 request over TLS using the async Tokio runtime.
 //!
 //! Demonstrates [`http11_send`] with `tokio-rustls` for TLS. The

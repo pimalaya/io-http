@@ -1,3 +1,5 @@
+//! # Bearer tokens
+//!
 //! OAuth 2.0 Bearer token usage ([RFC 6750]).
 //!
 //! Opaque tokens issued by an authorization server, transmitted in the

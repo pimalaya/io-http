@@ -1,3 +1,5 @@
+//! # Allocations
+//!
 //! Tests for what an exchange allocates, as counted by the allocator.
 //!
 //! The counters are per thread, so that tests running side by side do
@@ -6,7 +8,7 @@
 
 #![cfg(feature = "client")]
 
-mod script;
+mod scripted;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -29,7 +31,12 @@ use io_http::{
 };
 use url::Url;
 
-use crate::script::{HANDLE, HostOptions, exchange, exchange_with};
+use crate::scripted::{HANDLE, HostOptions, exchange, exchange_with};
+
+const BODY_LEN: usize = 4 * 1024 * 1024;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 thread_local! {
     static LIVE: Cell<usize> = const { Cell::new(0) };
@@ -60,9 +67,6 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
 /// Runs `work`; returns its value, the peak of live bytes above what
 /// was live at the start, and the number of allocations.
 fn measure<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -92,7 +96,6 @@ fn receive(response: &[u8], read_len: usize) -> Vec<u8> {
         other => panic!("unexpected result: {other:?}"),
     }
 }
-const BODY_LEN: usize = 4 * 1024 * 1024;
 
 #[test]
 fn content_length_body_held_once() {

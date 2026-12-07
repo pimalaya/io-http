@@ -1,3 +1,5 @@
+//! # HTTP/1.0
+//!
 //! HTTP/1.0 message syntax ([RFC 1945]).
 //!
 //! I/O-free coroutines implementing the HTTP/1.0 wire protocol: no sockets, no

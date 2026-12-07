@@ -1,3 +1,5 @@
+//! # HTTP/1.0 exchange
+//!
 //! I/O-free coroutine sending an HTTP/1.0 request and receiving its response
 //! ([RFC 1945]).
 //!
@@ -222,57 +224,4 @@ where
         keep_alive: out.keep_alive && framing != HttpBodyFraming::Close,
         response,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::net::Net;
-
-    use crate::{
-        rfc1945::send::*,
-        script::{HANDLE, Run, exchange},
-    };
-
-    fn send(reads: &[&[u8]]) -> Run<Result<HttpSendOutput, Http10SendError>> {
-        let request = HttpRequest::get("http://example.com".try_into().unwrap());
-        let opts = HttpSendOptions::default();
-        exchange(http10_send(Io::<Net>::new(), HANDLE, &request, opts), reads)
-    }
-
-    #[test]
-    fn body_length_completes() {
-        let run = send(&[b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"]);
-        assert_eq!(run.written, b"GET / HTTP/1.0\r\ncontent-length: 0\r\n\r\n");
-
-        let out = run.output.unwrap();
-        assert_eq!(out.response.version, "HTTP/1.0");
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.body, b"hello");
-        assert!(!out.keep_alive);
-    }
-
-    #[test]
-    fn body_eof_completes() {
-        let out = send(&[b"HTTP/1.0 200 OK\r\n\r\nhello ", b"world"])
-            .output
-            .unwrap();
-        assert_eq!(out.response.body, b"hello world");
-        assert!(!out.keep_alive);
-    }
-
-    #[test]
-    fn keep_alive_when_server_says_so() {
-        let reply = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
-        assert!(send(&[reply]).output.unwrap().keep_alive);
-    }
-
-    #[test]
-    fn invalid_content_length_errors() {
-        let reply = b"HTTP/1.0 200 OK\r\nContent-Length: notanumber\r\n\r\n";
-        let err = send(&[reply]).output.unwrap_err();
-        let Http10SendError::InvalidContentLength(s) = err else {
-            panic!("expected InvalidContentLength, got {err:?}");
-        };
-        assert_eq!(s, "notanumber");
-    }
 }

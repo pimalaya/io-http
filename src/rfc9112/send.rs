@@ -1,3 +1,5 @@
+//! # HTTP/1.1 exchange
+//!
 //! I/O-free coroutine sending an HTTP/1.1 request and receiving its
 //! response ([RFC 9112]).
 //!
@@ -131,6 +133,18 @@ pub enum Http11SendError {
     Net(NetError),
 }
 
+impl Http11SendError {
+    /// The error of a body read bounded by `opts`.
+    pub(crate) fn body(err: HttpBodyError, opts: HttpSendOptions) -> Self {
+        match err {
+            HttpBodyError::Eof => Self::Eof,
+            HttpBodyError::TooLarge => Self::BodyTooLarge(opts.max_body_len),
+            HttpBodyError::Chunks(err) => Self::ReadChunks(err),
+            HttpBodyError::Net(err) => Self::Net(err),
+        }
+    }
+}
+
 impl fmt::Display for Http11SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -196,18 +210,6 @@ impl From<Http11HeadersReadError> for Http11SendError {
                 Self::TooManyInterimResponses(limit)
             }
             Http11HeadersReadError::Net(err) => Self::Net(err),
-        }
-    }
-}
-
-impl Http11SendError {
-    /// The error of a body read bounded by `opts`.
-    pub(crate) fn body(err: HttpBodyError, opts: HttpSendOptions) -> Self {
-        match err {
-            HttpBodyError::Eof => Self::Eof,
-            HttpBodyError::TooLarge => Self::BodyTooLarge(opts.max_body_len),
-            HttpBodyError::Chunks(err) => Self::ReadChunks(err),
-            HttpBodyError::Net(err) => Self::Net(err),
         }
     }
 }
@@ -314,90 +316,5 @@ fn http11_body_framing(
         Ok(Some(len)) => Ok(HttpBodyFraming::Length(len)),
         Ok(None) => Ok(HttpBodyFraming::Close),
         Err(len) => Err(Http11SendError::InvalidContentLength(len)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::net::Net;
-
-    use crate::{
-        rfc9110::send::HttpRedirect,
-        rfc9112::send::*,
-        script::{HANDLE, Run, exchange},
-    };
-
-    type Sent = Run<Result<HttpSendOutput, Http11SendError>>;
-
-    fn send(url: &str, reads: &[&[u8]]) -> Sent {
-        let request = HttpRequest::get(url.try_into().unwrap());
-        let opts = HttpSendOptions::default();
-        exchange(http11_send(Io::<Net>::new(), HANDLE, &request, opts), reads)
-    }
-
-    #[test]
-    fn body_chunks_completes() {
-        let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let run = send("https://example.com", &[reply]);
-        assert_eq!(
-            run.written,
-            b"GET / HTTP/1.1\r\nhost: example.com\r\ncontent-length: 0\r\n\r\n"
-        );
-
-        let out = run.output.unwrap();
-        assert_eq!(out.response.version, "HTTP/1.1");
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.body, b"hello world");
-        assert!(run.unread.is_empty());
-        assert!(out.keep_alive);
-    }
-
-    #[test]
-    fn body_length_completes() {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-        let out = send("https://example.com", &[reply]).output.unwrap();
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.body, b"hello");
-        assert!(out.keep_alive);
-    }
-
-    #[test]
-    fn body_eof_completes() {
-        let reads: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\n\r\nhello ", b"world"];
-        let out = send("https://example.com", &reads).output.unwrap();
-        assert_eq!(out.response.body, b"hello world");
-    }
-
-    #[test]
-    fn invalid_content_length_errors() {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: notanumber\r\n\r\n";
-        let err = send("https://example.com", &[reply]).output.unwrap_err();
-        let Http11SendError::InvalidContentLength(s) = err else {
-            panic!("expected InvalidContentLength, got {err:?}");
-        };
-        assert_eq!(s, "notanumber");
-    }
-
-    #[test]
-    fn redirect_yields_wants_redirect() {
-        let url = "http://example.com/old";
-        let reply =
-            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n";
-        let out = send(url, &[reply]).output.unwrap();
-        let redirect = HttpRedirect::from_response(&url.try_into().unwrap(), &out.response);
-        let redirect = redirect.expect("a redirect");
-
-        assert_eq!(redirect.url.path(), "/new");
-        assert!(redirect.same_origin);
-        assert!(out.keep_alive);
-    }
-
-    #[test]
-    fn body_comes_out_of_the_buffer_and_the_next_response_stays() {
-        let reply =
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 204 No Content\r\n\r\n";
-        let run = send("http://example.com", &[reply]);
-        assert_eq!(run.output.unwrap().response.body, b"ok");
-        assert_eq!(run.unread, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec());
     }
 }

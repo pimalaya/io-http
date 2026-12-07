@@ -1,3 +1,5 @@
+//! # Basic authentication
+//!
 //! HTTP Basic authentication scheme ([RFC 7617]).
 //!
 //! Base64 `username:password` pair carried in the `Authorization` request

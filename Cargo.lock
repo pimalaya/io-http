@@ -368,6 +368,7 @@ dependencies = [
  "httparse",
  "io-free",
  "log",
+ "memchr",
  "pimalaya-stream",
  "rustls",
  "rustls-platform-verifier",

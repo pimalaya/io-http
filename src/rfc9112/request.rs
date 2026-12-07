@@ -1,3 +1,5 @@
+//! # HTTP/1.1 request head
+//!
 //! HTTP/1.1 request serialisation onto the wire ([RFC 9112 §3]).
 //!
 //! [RFC 9112 §3]: https://www.rfc-editor.org/rfc/rfc9112#section-3
@@ -78,69 +80,5 @@ impl HttpRequest {
         bytes.extend(CRLF_CRLF);
 
         Ok(bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{format, string::String};
-
-    use url::Url;
-
-    use crate::rfc9110::request::HttpRequest;
-
-    fn serialize(req: &HttpRequest) -> String {
-        String::from_utf8(req.to_http_11_vec().unwrap()).unwrap()
-    }
-
-    #[test]
-    fn host_generated_from_url() {
-        let req = HttpRequest::get(Url::parse("https://example.com/x").unwrap());
-        assert!(serialize(&req).contains("host: example.com\r\n"));
-    }
-
-    #[test]
-    fn host_keeps_non_default_port() {
-        let req = HttpRequest::get(Url::parse("https://example.com:8843/").unwrap());
-        assert!(serialize(&req).contains("host: example.com:8843\r\n"));
-    }
-
-    #[test]
-    fn host_omits_default_port() {
-        let req = HttpRequest::get(Url::parse("https://example.com:443/").unwrap());
-        assert!(serialize(&req).contains("host: example.com\r\n"));
-    }
-
-    #[test]
-    fn host_not_duplicated_when_set_by_caller() {
-        let req = HttpRequest::get(Url::parse("https://example.com/").unwrap())
-            .header("Host", "override.example");
-        let message = serialize(&req);
-        assert!(message.contains("Host: override.example\r\n"));
-        assert!(!message.contains("host: example.com\r\n"));
-    }
-
-    #[test]
-    fn no_char_adds_a_line_to_the_head() {
-        let request = || {
-            let url = Url::parse("https://example.com/").unwrap();
-            HttpRequest::get(url).header("X-A", "1")
-        };
-
-        let line_ends = |bytes: &[u8]| bytes.iter().filter(|b| b"\r\n".contains(b)).count();
-        let expected = line_ends(&request().to_http_11_vec().unwrap());
-
-        for c in (0..=0xFFu8).map(char::from) {
-            let mut method = request();
-            method.method = format!("GE{c}T");
-            let name = request().header(format!("X-{c}B"), "1");
-            let value = request().header("X-B", format!("1{c}"));
-
-            for (request, added) in [(method, 0), (name, 2), (value, 2)] {
-                if let Ok(bytes) = request.to_http_11_vec() {
-                    assert_eq!(line_ends(&bytes), expected + added, "{c:?}");
-                }
-            }
-        }
     }
 }

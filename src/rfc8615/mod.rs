@@ -1,3 +1,5 @@
+//! # Well-known URIs
+//!
 //! Well-Known URIs ([RFC 8615]).
 //!
 //! Reserves the `/.well-known/` path prefix on HTTP/HTTPS origins for

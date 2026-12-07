@@ -1,3 +1,5 @@
+//! # HTTP/1.0 request head
+//!
 //! HTTP/1.0 request serialisation onto the wire ([RFC 1945 §4]).
 //!
 //! [RFC 1945 §4]: https://www.rfc-editor.org/rfc/rfc1945#section-4

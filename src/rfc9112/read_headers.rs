@@ -1,3 +1,5 @@
+//! # Response head
+//!
 //! I/O-free coroutine reading and parsing an HTTP/1.X response head
 //! ([RFC 9112 §6]). Composed by `http10_send`, `http11_send` and the
 //! layer's streams.
@@ -28,6 +30,13 @@ use crate::{
     },
     rfc9112::version::HTTP_11,
 };
+
+/// Default maximum size in bytes of a response head: 64 KiB.
+pub const HTTP_DEFAULT_MAX_HEADERS_LEN: usize = 64 * 1024;
+
+/// Maximum number of interim 1xx responses skipped before the final
+/// one: 8.
+pub const HTTP11_MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Failure causes during the HTTP/1.X read-headers flow.
 #[derive(Debug)]
@@ -93,13 +102,6 @@ pub struct Http11HeadersReadOutput {
     /// Whether the server signalled the connection can be reused.
     pub keep_alive: bool,
 }
-
-/// Default maximum size in bytes of a response head: 64 KiB.
-pub const HTTP_DEFAULT_MAX_HEADERS_LEN: usize = 64 * 1024;
-
-/// Maximum number of interim 1xx responses skipped before the final
-/// one: 8.
-pub const HTTP11_MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Reads and parses an HTTP/1.X response head on `handle`, consuming it
 /// from the host's read buffer. Interim 1xx responses are skipped, except
@@ -256,89 +258,5 @@ impl HeadScan {
                 keep_alive,
             }));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{
-        rfc9112::read_headers::*,
-        script::{HANDLE, Step, exchange, script},
-    };
-
-    type Read = (
-        Result<Http11HeadersReadOutput, Http11HeadersReadError>,
-        Vec<u8>,
-    );
-
-    fn read(reads: &[&[u8]], max_len: usize) -> Read {
-        let io = Io::<io_free::net::Net>::new();
-        let run = exchange(http11_headers_read(io, HANDLE, max_len), reads);
-        (run.output, run.unread)
-    }
-
-    #[test]
-    fn parses_complete_head() {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
-        let (out, unread) = read(&[reply], HTTP_DEFAULT_MAX_HEADERS_LEN);
-        let out = out.unwrap();
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.version, "HTTP/1.1");
-        assert_eq!(out.response.header("content-type"), Some("text/plain"));
-        assert_eq!(unread, b"body");
-    }
-
-    #[test]
-    fn incomplete_head_wants_read() {
-        let io = Io::<io_free::net::Net>::new();
-        let steps = [Step::Read(b"HTTP/1.1 200 OK\r\n"), Step::Read(b"\r\n")];
-        let run = script(http11_headers_read(io, HANDLE, 64), &steps);
-        assert_eq!(*run.output.unwrap().response.status, 200);
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let (out, _) = read(&[b""], HTTP_DEFAULT_MAX_HEADERS_LEN);
-        assert!(matches!(out, Err(Http11HeadersReadError::Eof)));
-    }
-
-    #[test]
-    fn http10_keep_alive_defaults_false() {
-        let (out, _) = read(&[b"HTTP/1.0 200 OK\r\n\r\n"], HTTP_DEFAULT_MAX_HEADERS_LEN);
-        let out = out.unwrap();
-        assert!(!out.keep_alive);
-        assert_eq!(out.response.version, "HTTP/1.0");
-    }
-
-    #[test]
-    fn http11_keep_alive_defaults_true() {
-        let (out, _) = read(&[b"HTTP/1.1 200 OK\r\n\r\n"], HTTP_DEFAULT_MAX_HEADERS_LEN);
-        assert!(out.unwrap().keep_alive);
-    }
-
-    #[test]
-    fn connection_close_overrides_default() {
-        let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
-        let (out, _) = read(&[reply], HTTP_DEFAULT_MAX_HEADERS_LEN);
-        assert!(!out.unwrap().keep_alive);
-    }
-
-    #[test]
-    fn partial_head_over_limit_errors() {
-        let reads: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\n", b"X-Filler: aaaaaaaaaaaaaaaa\r\n"];
-        let (out, _) = read(&reads, 32);
-        assert!(
-            matches!(out, Err(Http11HeadersReadError::TooLarge(32))),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn complete_head_over_limit_errors() {
-        let (out, _) = read(&[b"HTTP/1.1 200 OK\r\n\r\n"], 16);
-        assert!(
-            matches!(out, Err(Http11HeadersReadError::TooLarge(16))),
-            "{out:?}"
-        );
     }
 }

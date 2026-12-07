@@ -1,3 +1,5 @@
+//! # Tokio client
+//!
 //! Full tokio client: implement [`HttpClientAsync`] with the
 //! [`HttpLayer`] over tokio sockets and tokio-rustls, then let the trait
 //! supply the request surface.
@@ -25,7 +27,7 @@ use io_free::{
     pump::{Answer, Pump, PumpState},
 };
 use io_http::{
-    client::{HttpClientAsync, HttpClientError},
+    client::{HttpClientAsync, error::HttpClientError},
     coroutine::{Http, HttpOutput, HttpYield},
     layer::HttpLayer,
     rfc9110::{request::HttpRequest, send::HttpRedirect},

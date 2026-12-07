@@ -1,3 +1,5 @@
+//! # HTTP/1.0 over std
+//!
 //! HTTP/1.0 request over a plain TCP connection (blocking).
 //!
 //! Demonstrates [`http10_send`] with the synchronous `std` runtime: a

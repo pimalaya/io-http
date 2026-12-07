@@ -1,3 +1,5 @@
+//! # HTTP response
+//!
 //! HTTP response type ([RFC 9110 §15]).
 //!
 //! [RFC 9110 §15]: https://www.rfc-editor.org/rfc/rfc9110#section-15
@@ -127,17 +129,6 @@ pub(crate) struct HttpResponseBuilder {
 }
 
 #[cfg(feature = "client")]
-impl Default for HttpResponseBuilder {
-    fn default() -> Self {
-        Self {
-            status: None,
-            version: "HTTP/1.1".into(),
-            headers: Vec::new(),
-        }
-    }
-}
-
-#[cfg(feature = "client")]
 impl HttpResponseBuilder {
     pub(crate) fn header(&mut self, name: &str, value: &[u8]) {
         let value = String::from_utf8_lossy(value).into_owned();
@@ -154,51 +145,23 @@ impl HttpResponseBuilder {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "client")]
+impl Default for HttpResponseBuilder {
+    fn default() -> Self {
+        Self {
+            status: None,
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
 mod tests {
-    use alloc::{format, vec};
+    use alloc::vec;
 
     use crate::rfc9110::response::*;
 
-    #[test]
-    fn header_case_insensitive() {
-        let response = HttpResponse {
-            status: HttpStatusCode(200),
-            version: String::new(),
-            headers: vec![("Content-Type".into(), "text/html".into())],
-            body: vec![],
-        };
-        assert_eq!(response.header("content-type"), Some("text/html"));
-        assert_eq!(response.header("CONTENT-TYPE"), Some("text/html"));
-        assert_eq!(response.header("Content-Type"), Some("text/html"));
-    }
-
-    #[test]
-    fn header_missing_returns_none() {
-        let response = HttpResponse {
-            status: HttpStatusCode(200),
-            version: String::new(),
-            headers: vec![],
-            body: vec![],
-        };
-        assert_eq!(response.header("x-missing"), None);
-    }
-
-    #[test]
-    fn header_returns_first_match() {
-        let response = HttpResponse {
-            status: HttpStatusCode(200),
-            version: String::new(),
-            headers: vec![
-                ("X-Foo".into(), "first".into()),
-                ("x-foo".into(), "second".into()),
-            ],
-            body: vec![],
-        };
-        assert_eq!(response.header("x-foo"), Some("first"));
-    }
-
-    #[cfg(feature = "client")]
     #[test]
     fn builder_stores_headers_lowercase() {
         let mut builder = HttpResponseBuilder::default();
@@ -206,21 +169,18 @@ mod tests {
         assert_eq!(builder.headers[0].0, "content-type");
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn builder_build_defaults_to_200() {
         let response = HttpResponseBuilder::default().build(vec![]);
         assert_eq!(*response.status, 200);
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn builder_default_version_is_http11() {
         let response = HttpResponseBuilder::default().build(vec![]);
         assert_eq!(response.version, "HTTP/1.1");
     }
 
-    #[cfg(feature = "client")]
     #[test]
     fn builder_build_transfers_fields() {
         let mut builder = HttpResponseBuilder {
@@ -232,58 +192,5 @@ mod tests {
         assert_eq!(*response.status, 404);
         assert_eq!(response.header("x-custom"), Some("value"));
         assert_eq!(response.body, b"not found");
-    }
-
-    #[test]
-    fn debug_redacts_sensitive_headers_and_body() {
-        let response = HttpResponse {
-            status: HttpStatusCode(200),
-            version: "HTTP/1.1".into(),
-            headers: vec![
-                ("set-cookie".into(), "sid=abc123".into()),
-                ("content-type".into(), "application/json".into()),
-            ],
-            body: br#"{"access_token":"secret-token"}"#.to_vec(),
-        };
-        let debug = format!("{response:?}");
-
-        assert!(!debug.contains("abc123"), "got {debug}");
-        assert!(!debug.contains("secret-token"), "got {debug}");
-        assert!(debug.contains("application/json"), "got {debug}");
-        assert!(debug.contains("body: [31 bytes]"), "got {debug}");
-    }
-
-    /// A location, absolute or relative, keeps its host and path but not
-    /// its userinfo nor its query values.
-    #[test]
-    fn debug_redacts_the_location_userinfo_and_query() {
-        let locations = [
-            "https://alice:hunter2@other.example.com/x?token=s3cr3t#frag",
-            "/x?token=s3cr3t",
-            "//alice:hunter2@other.example.com/x",
-        ];
-
-        let shown = [
-            "\"https://[REDACTED]@other.example.com/x?token=[REDACTED]\"",
-            "\"/x?token=[REDACTED]\"",
-            "\"[REDACTED]\"",
-        ];
-
-        for (location, shown) in locations.into_iter().zip(shown) {
-            let response = HttpResponse {
-                status: HttpStatusCode(302),
-                version: "HTTP/1.1".into(),
-                headers: vec![("location".into(), location.into())],
-                body: Vec::new(),
-            };
-            let debug = format!("{response:?}");
-
-            assert!(!debug.contains("hunter2"), "got {debug}");
-            assert!(!debug.contains("s3cr3t"), "got {debug}");
-            assert!(
-                debug.contains(&format!("(\"location\", {shown})")),
-                "got {debug}"
-            );
-        }
     }
 }

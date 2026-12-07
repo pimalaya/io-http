@@ -1,3 +1,5 @@
+//! # Server-Sent Events
+//!
 //! W3C Server-Sent Events client.
 //!
 //! The frame parser is decoupled from the body transport: bytes come in

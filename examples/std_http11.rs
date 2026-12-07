@@ -1,3 +1,5 @@
+//! # HTTP/1.1 with the std client
+//!
 //! HTTP/1.1 request via the std-blocking [`HttpClientStd`].
 //!
 //! The client keeps one connection per origin on pimalaya-stream's
@@ -14,7 +16,7 @@
 use std::env;
 
 use io_http::{
-    client::{HttpClient, HttpClientStd},
+    client::{HttpClient, std::HttpClientStd},
     rfc9110::request::HttpRequest,
 };
 use log::info;

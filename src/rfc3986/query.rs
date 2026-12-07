@@ -1,3 +1,5 @@
+//! # URL query
+//!
 //! URL query pairs from a parameter struct ([RFC 3986 §3.4]).
 //!
 //! A no_std serde serializer flattening a struct of scalars, options

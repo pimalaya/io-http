@@ -1,3 +1,5 @@
+//! # Authentication challenges
+//!
 //! HTTP authentication challenges ([RFC 9110 §11.6.1]).
 //!
 //! Parses `WWW-Authenticate` (and `Proxy-Authenticate`) header values
@@ -165,84 +167,4 @@ fn unquote(value: &str) -> String {
     }
 
     unquoted
-}
-
-#[cfg(test)]
-mod tests {
-
-    use crate::rfc9110::challenge::HttpChallenge;
-
-    #[test]
-    fn single_challenge_with_params() {
-        let challenges = HttpChallenge::parse_all(
-            r#"Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource""#,
-        );
-
-        assert_eq!(challenges.len(), 1);
-        assert_eq!(challenges[0].scheme, "bearer");
-        assert_eq!(
-            challenges[0].param("Resource_Metadata"),
-            Some("https://api.example.com/.well-known/oauth-protected-resource"),
-        );
-    }
-
-    #[test]
-    fn multiple_challenges_share_the_comma_separator() {
-        let challenges = HttpChallenge::parse_all(
-            r#"Basic realm="carddav.example.com", Bearer, Digest qop="auth,auth-int""#,
-        );
-
-        assert_eq!(challenges.len(), 3);
-        assert_eq!(challenges[0].scheme, "basic");
-        assert_eq!(challenges[0].param("realm"), Some("carddav.example.com"));
-        assert_eq!(challenges[1].scheme, "bearer");
-        assert!(challenges[1].params.is_empty());
-        // NOTE: the quoted comma does not split the digest parameter.
-        assert_eq!(challenges[2].param("qop"), Some("auth,auth-int"));
-    }
-
-    #[test]
-    fn token68_blobs_are_not_parameters() {
-        let challenges = HttpChallenge::parse_all("Negotiate YWJjZGVmZw==, Basic realm=dav");
-
-        assert_eq!(challenges.len(), 2);
-        assert_eq!(challenges[0].scheme, "negotiate");
-        assert!(challenges[0].params.is_empty());
-        assert_eq!(challenges[1].param("realm"), Some("dav"));
-    }
-
-    #[test]
-    fn quoted_space_past_first_parameter_stays_in_challenge() {
-        let challenges = HttpChallenge::parse_all(
-            r#"Bearer realm="example", error="invalid_token", error_description="The access token expired""#,
-        );
-
-        assert_eq!(challenges.len(), 1, "got {challenges:?}");
-        assert_eq!(challenges[0].scheme, "bearer");
-        assert_eq!(challenges[0].param("realm"), Some("example"));
-        assert_eq!(challenges[0].param("error"), Some("invalid_token"));
-        assert_eq!(
-            challenges[0].param("error_description"),
-            Some("The access token expired"),
-        );
-    }
-
-    #[test]
-    fn blanks_around_equal_sign_stay_in_challenge() {
-        let challenges = HttpChallenge::parse_all(
-            "Bearer realm = \"a b\", scope\t=\t\"openid profile\", Basic realm = dav",
-        );
-
-        assert_eq!(challenges.len(), 2, "got {challenges:?}");
-        assert_eq!(challenges[0].param("realm"), Some("a b"));
-        assert_eq!(challenges[0].param("scope"), Some("openid profile"));
-        assert_eq!(challenges[1].scheme, "basic");
-        assert_eq!(challenges[1].param("realm"), Some("dav"));
-    }
-
-    #[test]
-    fn quoted_escapes_resolve() {
-        let challenges = HttpChallenge::parse_all(r#"Basic realm="a \"quoted\" realm""#);
-        assert_eq!(challenges[0].param("realm"), Some(r#"a "quoted" realm"#));
-    }
 }

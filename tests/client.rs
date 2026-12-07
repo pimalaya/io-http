@@ -1,3 +1,5 @@
+//! # Std client
+//!
 //! Tests for the std client against loopback servers.
 
 #![cfg(feature = "std")]
@@ -12,7 +14,7 @@ use std::{
 
 use io_free::net::{NetError, NetProfile};
 use io_http::{
-    client::{HttpClient, HttpClientError, HttpClientStd},
+    client::{HttpClient, error::HttpClientError, std::HttpClientStd},
     coroutine::{HttpSendError, HttpSendParams},
     rfc9110::request::HttpRequest,
 };

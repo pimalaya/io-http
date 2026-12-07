@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:io-free"]
+client = ["dep:io-free", "dep:memchr"]
 serde = ["dep:serde"]
 std = ["client", "dep:pimalaya-stream", "pimalaya-stream/net"]
 
@@ -57,6 +57,7 @@ base64-codec = { version = "0.1", default-features = false, features = ["alloc"]
 httparse = { version = "1.10", default-features = false }
 io-free = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
+memchr = { version = "2", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }

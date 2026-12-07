@@ -85,3 +85,12 @@ The `Debug` of `HttpClientStd` SHALL show its layer and its read timeout, never 
 - GIVEN a client whose host goes through a SOCKS5 proxy with a user name
 - WHEN it is printed with `{:?}`
 - THEN neither the proxy host nor the user name appears
+
+### Requirement: The client module splits by concern
+
+`client` SHALL hold the `HttpClient` and `HttpClientAsync` traits and `IO`, `client::error` SHALL hold `HttpClientError`, and `client::std` (`std` feature) SHALL hold `HttpClientStd`, `SseStream` and `HTTP_READ_TIMEOUT`. No module SHALL re-export another's items.
+
+#### Scenario: An API crate's std client
+- GIVEN an API crate wrapping the std client
+- WHEN it imports `client::{HttpClient, error::HttpClientError, std::{HttpClientStd, HTTP_READ_TIMEOUT}}`
+- THEN it builds, and `client::HttpClientStd` does not

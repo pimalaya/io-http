@@ -1,3 +1,5 @@
+//! # Response body
+//!
 //! Reading a response body whatever its framing ([RFC 9112 §6.3]), whole
 //! or piece by piece.
 //!
@@ -20,17 +22,6 @@ use crate::{
     rfc9112::chunk::{ChunkDecoder, Decoded, Http11ChunksReadError, Http11ChunksReadOptions},
 };
 
-/// How a response body ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HttpBodyFraming {
-    /// After this many bytes; none for a response without body.
-    Length(usize),
-    /// After the last chunk and the trailer section.
-    Chunked,
-    /// When the server closes the connection.
-    Close,
-}
-
 /// Why a body read failed.
 #[derive(Debug)]
 pub(crate) enum HttpBodyError {
@@ -42,6 +33,17 @@ pub(crate) enum HttpBodyError {
     Chunks(Http11ChunksReadError),
     /// The host failed the read.
     Net(NetError),
+}
+
+/// How a response body ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HttpBodyFraming {
+    /// After this many bytes; none for a response without body.
+    Length(usize),
+    /// After the last chunk and the trailer section.
+    Chunked,
+    /// When the server closes the connection.
+    Close,
 }
 
 /// A response body being read.

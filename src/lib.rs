@@ -97,9 +97,5 @@ pub mod rfc8615;
 pub mod rfc9110;
 pub mod rfc9112;
 #[cfg(feature = "client")]
-mod scan;
-#[cfg(all(test, feature = "client"))]
-mod script;
-#[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod sse;

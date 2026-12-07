@@ -1,3 +1,5 @@
+//! # HTTP/1.0 exchange
+//!
 //! Tests for RFC 1945: HTTP/1.0 message syntax.
 //!
 //! All tests drive [`http10_send`] against a pre-crafted in-memory
@@ -5,7 +7,7 @@
 
 #![cfg(feature = "client")]
 
-mod script;
+mod scripted;
 
 use io_free::{io::Io, net::Net};
 use io_http::{
@@ -14,11 +16,11 @@ use io_http::{
 };
 use url::Url;
 
-use crate::script::{HANDLE, exchange};
-
-type Sent = Result<HttpSendOutput, Http10SendError>;
+use crate::scripted::{HANDLE, exchange};
 
 const IO: Io<Net> = Io::new();
+
+type Sent = Result<HttpSendOutput, Http10SendError>;
 
 fn url() -> Url {
     Url::parse("http://example.com/").unwrap()
@@ -288,7 +290,7 @@ fn err_on_endless_interim_responses() {
     let request = new_request();
     let send = http10_send(IO, HANDLE, &request, HttpSendOptions::default());
 
-    let sent = script::run(send, || {
+    let sent = scripted::run(send, || {
         reads += 1;
         assert!(reads <= 1000, "still reading after 1000 interim responses");
         b"HTTP/1.1 102 Processing\r\n\r\n"
@@ -343,5 +345,61 @@ fn transfer_encoding_never_reusable() {
     match test(response) {
         Ok(out) => assert!(!out.keep_alive, "HTTP/1.0 with Transfer-Encoding reusable"),
         other => panic!("unexpected result: {other:?}"),
+    }
+}
+
+mod send {
+    use io_free::{io::Io, net::Net};
+    use io_http::{
+        rfc1945::send::*,
+        rfc9110::{
+            request::HttpRequest,
+            send::{HttpSendOptions, HttpSendOutput},
+        },
+    };
+
+    use crate::scripted::{HANDLE, Run, exchange};
+
+    fn send(reads: &[&[u8]]) -> Run<Result<HttpSendOutput, Http10SendError>> {
+        let request = HttpRequest::get("http://example.com".try_into().unwrap());
+        let opts = HttpSendOptions::default();
+        exchange(http10_send(Io::<Net>::new(), HANDLE, &request, opts), reads)
+    }
+
+    #[test]
+    fn body_length_completes() {
+        let run = send(&[b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello"]);
+        assert_eq!(run.written, b"GET / HTTP/1.0\r\ncontent-length: 0\r\n\r\n");
+
+        let out = run.output.unwrap();
+        assert_eq!(out.response.version, "HTTP/1.0");
+        assert_eq!(*out.response.status, 200);
+        assert_eq!(out.response.body, b"hello");
+        assert!(!out.keep_alive);
+    }
+
+    #[test]
+    fn body_eof_completes() {
+        let out = send(&[b"HTTP/1.0 200 OK\r\n\r\nhello ", b"world"])
+            .output
+            .unwrap();
+        assert_eq!(out.response.body, b"hello world");
+        assert!(!out.keep_alive);
+    }
+
+    #[test]
+    fn keep_alive_when_server_says_so() {
+        let reply = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+        assert!(send(&[reply]).output.unwrap().keep_alive);
+    }
+
+    #[test]
+    fn invalid_content_length_errors() {
+        let reply = b"HTTP/1.0 200 OK\r\nContent-Length: notanumber\r\n\r\n";
+        let err = send(&[reply]).output.unwrap_err();
+        let Http10SendError::InvalidContentLength(s) = err else {
+            panic!("expected InvalidContentLength, got {err:?}");
+        };
+        assert_eq!(s, "notanumber");
     }
 }

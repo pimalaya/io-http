@@ -1,3 +1,5 @@
+//! # Header names
+//!
 //! Common HTTP header name constants ([RFC 9110 §5]), lowercase.
 //!
 //! [RFC 9110 §5]: https://www.rfc-editor.org/rfc/rfc9110#section-5

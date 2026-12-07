@@ -1,3 +1,5 @@
+//! # Server-Sent Events frames
+//!
 //! I/O-free parser decoding a W3C [Server-Sent Events] stream.
 //! Line-oriented: the parser never completes on its own, it fails once
 //! a line or an event exceeds its limit, and the caller stops when the
@@ -13,11 +15,9 @@ use alloc::{
 };
 
 use log::trace;
+use memchr::{memchr, memchr2};
 
-use crate::{
-    rfc9110::chars::{CR, LF},
-    scan::position,
-};
+use crate::rfc9110::chars::{CR, LF};
 
 /// Default value of [`SseFrameParser::max_line_len`]: 64 KiB.
 pub const SSE_DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
@@ -86,23 +86,6 @@ pub struct SseFrameParser {
     retry: Option<u64>,
 }
 
-impl Default for SseFrameParser {
-    fn default() -> Self {
-        Self {
-            max_line_len: SSE_DEFAULT_MAX_LINE_LEN,
-            max_event_len: SSE_DEFAULT_MAX_EVENT_LEN,
-            buf: Vec::new(),
-            start: 0,
-            scanned: 0,
-            bom_checked: false,
-            event: None,
-            data: String::new(),
-            last_event_id: None,
-            retry: None,
-        }
-    }
-}
-
 impl SseFrameParser {
     /// Last-event-id seen so far; persists across dispatched frames so a
     /// reconnecting caller can resume via the `Last-Event-ID` header.
@@ -118,7 +101,7 @@ impl SseFrameParser {
         let rest = &self.buf[self.start..];
         let from = self.scanned;
 
-        let Some(eol) = position(&rest[from..], |b| (b == CR) | (b == LF)) else {
+        let Some(eol) = memchr2(CR, LF, &rest[from..]) else {
             self.scanned = rest.len();
             return None;
         };
@@ -249,10 +232,27 @@ impl SseFrameParser {
     }
 }
 
+impl Default for SseFrameParser {
+    fn default() -> Self {
+        Self {
+            max_line_len: SSE_DEFAULT_MAX_LINE_LEN,
+            max_event_len: SSE_DEFAULT_MAX_EVENT_LEN,
+            buf: Vec::new(),
+            start: 0,
+            scanned: 0,
+            bom_checked: false,
+            event: None,
+            data: String::new(),
+            last_event_id: None,
+            retry: None,
+        }
+    }
+}
+
 /// Splits a non-empty SSE line on the first `:`; a single leading SP
 /// in the value is stripped per spec.
 fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
-    match position(line, |b| b == b':') {
+    match memchr(b':', line) {
         None => (line, &[]),
         Some(colon) => {
             let name = &line[..colon];
@@ -262,332 +262,5 @@ fn split_field(line: &[u8]) -> (&[u8], &[u8]) {
             }
             (name, value)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec;
-
-    use crate::sse::frame::*;
-
-    /// Feeds `arg`, when some, then parses the next event.
-    fn step(
-        parser: &mut SseFrameParser,
-        arg: Option<&[u8]>,
-    ) -> Result<Option<SseFrame>, SseFrameParserError> {
-        if let Some(bytes) = arg {
-            parser.feed(bytes);
-        }
-
-        parser.next_frame()
-    }
-
-    fn collect(stream: &[u8]) -> Vec<SseFrame> {
-        collect_slices(&[stream])
-    }
-
-    fn collect_slices(slices: &[&[u8]]) -> Vec<SseFrame> {
-        let mut parser = SseFrameParser::default();
-        let mut frames = Vec::new();
-
-        for slice in slices {
-            let mut arg = Some(*slice);
-
-            loop {
-                match step(&mut parser, arg.take()) {
-                    Ok(Some(frame)) => frames.push(frame),
-                    Ok(None) => break,
-                    Err(err) => panic!("{err}"),
-                }
-            }
-        }
-
-        frames
-    }
-
-    /// The error a step completed with, `None` when it wants bytes.
-    fn end(state: Result<Option<SseFrame>, SseFrameParserError>) -> Option<SseFrameParserError> {
-        match state {
-            Ok(None) => None,
-            Ok(Some(frame)) => {
-                panic!("got {frame:?}")
-            }
-            Err(err) => Some(err),
-        }
-    }
-
-    #[test]
-    fn single_data_event() {
-        let frames = collect(b"data: hello\n\n");
-        assert_eq!(
-            frames,
-            vec![SseFrame {
-                event: None,
-                data: "hello".into(),
-                id: None,
-                retry: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn multi_line_data_joined_by_newline() {
-        let frames = collect(b"data: hello\ndata: world\n\n");
-        assert_eq!(frames[0].data, "hello\nworld");
-    }
-
-    #[test]
-    fn event_and_id_fields() {
-        let frames = collect(b"event: state\ndata: x\nid: 42\n\n");
-        assert_eq!(frames[0].event.as_deref(), Some("state"));
-        assert_eq!(frames[0].data, "x");
-        assert_eq!(frames[0].id.as_deref(), Some("42"));
-    }
-
-    #[test]
-    fn retry_parsed_when_integer() {
-        let frames = collect(b"retry: 5000\ndata: x\n\n");
-        assert_eq!(frames[0].retry, Some(5000));
-    }
-
-    #[test]
-    fn retry_ignored_when_non_integer() {
-        let frames = collect(b"retry: hello\ndata: x\n\n");
-        assert_eq!(frames[0].retry, None);
-    }
-
-    #[test]
-    fn comment_lines_ignored() {
-        let frames = collect(b": keep-alive\ndata: x\n\n");
-        assert_eq!(frames[0].data, "x");
-    }
-
-    #[test]
-    fn empty_event_no_dispatch() {
-        let frames = collect(b"\n\n\n");
-        assert!(frames.is_empty());
-    }
-
-    #[test]
-    fn id_persists_across_events() {
-        let mut parser = SseFrameParser::default();
-        let mut arg: Option<&[u8]> = Some(b"id: 1\ndata: a\n\ndata: b\n\n");
-        let mut frames = Vec::new();
-
-        loop {
-            match step(&mut parser, arg.take()) {
-                Ok(Some(frame)) => frames.push(frame),
-                Ok(None) => break,
-                Err(err) => panic!("{err}"),
-            }
-        }
-
-        assert_eq!(frames[0].id.as_deref(), Some("1"));
-        assert_eq!(frames[1].id.as_deref(), Some("1"));
-        assert_eq!(parser.last_event_id(), Some("1"));
-    }
-
-    #[test]
-    fn id_with_null_is_ignored() {
-        let mut parser = SseFrameParser::default();
-        let stream = b"id: bad\0\ndata: x\n\n";
-        let arg: Option<&[u8]> = Some(stream);
-
-        match step(&mut parser, arg) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                unreachable!("wants bytes");
-            }
-            Err(err) => panic!("{err}"),
-        }
-
-        assert_eq!(parser.last_event_id(), None);
-    }
-
-    #[test]
-    fn crlf_line_separator() {
-        let frames = collect(b"data: hello\r\n\r\n");
-        assert_eq!(frames[0].data, "hello");
-    }
-
-    #[test]
-    fn bare_cr_line_separator() {
-        let frames = collect(b"data: hello\r\rTAIL");
-        assert_eq!(frames[0].data, "hello");
-    }
-
-    #[test]
-    fn bom_stripped_at_stream_start() {
-        let frames = collect(b"\xEF\xBB\xBFdata: hello\n\n");
-        assert_eq!(frames[0].data, "hello");
-    }
-
-    #[test]
-    fn bom_split_across_resumes_stripped() {
-        let frames = collect_slices(&[b"\xEF\xBB", b"\xBFdata: hello\n\n"]);
-        assert_eq!(frames[0].data, "hello");
-    }
-
-    #[test]
-    fn bom_after_first_line_kept() {
-        let frames = collect_slices(&[b"\n", b"\xEF\xBB\xBFdata: hello\n\n"]);
-        assert!(frames.is_empty());
-    }
-
-    #[test]
-    fn field_value_leading_space_stripped() {
-        let frames = collect(b"data:  hello\n\n");
-        assert_eq!(frames[0].data, " hello");
-    }
-
-    #[test]
-    fn field_no_value() {
-        let frames = collect(b"data\n\n");
-        assert_eq!(frames[0].data, "");
-    }
-
-    #[test]
-    fn incomplete_then_resumed() {
-        let mut parser = SseFrameParser::default();
-        let mut arg: Option<&[u8]> = Some(b"data: hel");
-        let mut frames = Vec::new();
-
-        loop {
-            match step(&mut parser, arg.take()) {
-                Ok(Some(frame)) => {
-                    frames.push(frame);
-                    break;
-                }
-                Ok(None) => {
-                    if arg.is_none() {
-                        arg = Some(b"lo\n\n");
-                    } else {
-                        break;
-                    }
-                }
-                Err(err) => panic!("{err}"),
-            }
-        }
-
-        assert_eq!(frames[0].data, "hello");
-    }
-
-    #[test]
-    fn byte_by_byte_matches_whole() {
-        let stream = b"event: a\r\ndata: x\r\rdata: y\n: c\r\n\r\nid: 2\rdata: z\r\n\n";
-        let bytes: Vec<&[u8]> = stream.chunks(1).collect();
-        let frames = collect_slices(&bytes);
-
-        assert_eq!(frames.len(), 3);
-        assert_eq!(frames, collect(stream));
-    }
-
-    #[test]
-    fn partial_line_over_default_limit_errors() {
-        let mut parser = SseFrameParser::default();
-        let line = vec![b'a'; SSE_DEFAULT_MAX_LINE_LEN + 1];
-        let err = SseFrameParserError::LineTooLarge(SSE_DEFAULT_MAX_LINE_LEN);
-
-        let state = step(&mut parser, Some(&line));
-        assert_eq!(end(state), Some(err));
-    }
-
-    #[test]
-    fn unfinished_event_over_default_limit_errors() {
-        let mut parser = SseFrameParser::default();
-        let lines = b"data: 0123456789abcdef\n".repeat(64 * 1024 + 1);
-        let err = SseFrameParserError::EventTooLarge(SSE_DEFAULT_MAX_EVENT_LEN);
-
-        let state = step(&mut parser, Some(&lines));
-        assert_eq!(end(state), Some(err));
-    }
-
-    #[test]
-    fn line_at_limit_passes() {
-        let mut parser = SseFrameParser {
-            max_line_len: 8,
-            ..Default::default()
-        };
-
-        let state = step(&mut parser, Some(b"data: ab\r"));
-        assert_eq!(end(state), None);
-
-        let state = step(&mut parser, Some(b"\n\n"));
-        let Ok(Some(frame)) = state else {
-            panic!("got {state:?}");
-        };
-        assert_eq!(frame.data, "ab");
-    }
-
-    #[test]
-    fn line_over_limit_errors_whole_or_split() {
-        let stream = b"data: abc\n\n";
-        let err = Some(SseFrameParserError::LineTooLarge(8));
-
-        let mut parser = SseFrameParser {
-            max_line_len: 8,
-            ..Default::default()
-        };
-        assert_eq!(end(step(&mut parser, Some(stream))), err);
-
-        let mut parser = SseFrameParser {
-            max_line_len: 8,
-            ..Default::default()
-        };
-        assert_eq!(end(step(&mut parser, Some(&stream[..8]))), None);
-        assert_eq!(end(step(&mut parser, Some(&stream[8..9]))), err);
-    }
-
-    #[test]
-    fn event_at_limit_passes() {
-        let mut parser = SseFrameParser {
-            max_event_len: 5,
-            ..Default::default()
-        };
-
-        let state = step(&mut parser, Some(b"data: ab\ndata: cd\n\n"));
-        let Ok(Some(frame)) = state else {
-            panic!("got {state:?}");
-        };
-        assert_eq!(frame.data, "ab\ncd");
-    }
-
-    #[test]
-    fn event_over_limit_errors_again_on_resume() {
-        let mut parser = SseFrameParser {
-            max_event_len: 5,
-            ..Default::default()
-        };
-
-        let state = step(&mut parser, Some(b"data: ab\ndata: cde\n\n"));
-        assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(5)));
-
-        let state = step(&mut parser, Some(b"data: f\n\n"));
-        assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(5)));
-    }
-
-    #[test]
-    fn empty_data_lines_over_limit_errors() {
-        let mut parser = SseFrameParser {
-            max_event_len: 2,
-            ..Default::default()
-        };
-
-        let state = step(&mut parser, Some(b"data\ndata\ndata\ndata\n"));
-        assert_eq!(end(state), Some(SseFrameParserError::EventTooLarge(2)));
-    }
-
-    #[test]
-    fn unknown_field_ignored() {
-        let frames = collect(b"foobar: x\ndata: y\n\n");
-        assert_eq!(frames[0].data, "y");
-    }
-
-    #[test]
-    fn event_resets_after_dispatch() {
-        let frames = collect(b"event: a\ndata: x\n\ndata: y\n\n");
-        assert_eq!(frames[0].event.as_deref(), Some("a"));
-        assert_eq!(frames[1].event, None);
     }
 }

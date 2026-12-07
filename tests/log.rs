@@ -1,8 +1,10 @@
+//! # Logs
+//!
 //! Tests for what the crate logs: no credential reaches a log line.
 
 #![cfg(feature = "client")]
 
-mod script;
+mod scripted;
 
 use std::sync::Mutex;
 
@@ -14,7 +16,7 @@ use io_http::{
 use log::{LevelFilter, Log, Metadata, Record};
 use url::Url;
 
-use crate::script::{HANDLE, exchange};
+use crate::scripted::{HANDLE, exchange};
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
