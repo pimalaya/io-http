@@ -594,6 +594,9 @@ pub fn http_redirect_decide<V: Yields<HttpRedirectDecide>>(
 /// [`HttpRedirectDecide`], proposing what `proposed` gives for it. Any
 /// other method never asks and never follows, idempotent or not, so that
 /// a request changing the server's state is never sent again elsewhere.
+/// A redirect from `https` to any other scheme never asks and never
+/// follows either, whatever the host would decide: the next request, its
+/// credentials or its body would leave in clear.
 ///
 /// The next exchange is `sent` to the redirect target, its method and
 /// body kept, its `Host` regenerated from the target, and its
@@ -611,6 +614,11 @@ pub async fn http_redirect_follow<V: Yields<HttpRedirectDecide>>(
 
     if !HTTP_SAFE_METHODS.contains(&request.method.as_str()) {
         debug!("never follow the redirect of a {} request", request.method);
+        return None;
+    }
+
+    if request.url.scheme() == "https" && redirect.url.scheme() != "https" {
+        debug!("never follow a redirect leaving https");
         return None;
     }
 
@@ -1020,6 +1028,52 @@ mod tests {
                 assert!(asked.is_empty(), "{method} {status} asked");
                 assert!(next.is_none(), "{method} {status} followed");
             }
+        }
+    }
+
+    /// A redirect leaving `https` never asks and never follows, whatever
+    /// the host would decide, its status and the method being safe.
+    #[test]
+    fn redirect_follow_leaving_https_never_asks() {
+        let targets = [
+            "http://example.com/b",
+            "http://other.example/b",
+            "ws://example.com/b",
+            "ftp://example.com/b",
+        ];
+
+        for to in targets {
+            for status in [301, 302, 303, 307, 308] {
+                let sent = sent("GET", "https://example.com/a");
+                let response = redirect(status, to);
+                let follow_all = HttpRedirectDecision::FollowWithAuth;
+                let (next, asked) = follow(&sent, &response, follow_all, follow_all);
+
+                assert!(asked.is_empty(), "{status} to {to} asked");
+                assert!(next.is_none(), "{status} to {to} followed");
+            }
+        }
+    }
+
+    /// A redirect staying on `https`, or rising from `http` to `https`,
+    /// still asks and follows as the host decides.
+    #[test]
+    fn redirect_follow_onto_https_asks() {
+        let hops = [
+            ("https://example.com/a", "https://other.example/b"),
+            ("http://example.com/a", "https://example.com/b"),
+            ("http://example.com/a", "http://other.example/b"),
+        ];
+
+        for (from, to) in hops {
+            let sent = sent("GET", from);
+            let response = redirect(302, to);
+            let follow_all = HttpRedirectDecision::FollowWithAuth;
+            let (next, asked) = follow(&sent, &response, follow_all, follow_all);
+
+            assert_eq!(asked.len(), 1, "{from} to {to} did not ask");
+            let next = next.expect("the host decided to follow");
+            assert_eq!(next.request.url.as_str(), to);
         }
     }
 

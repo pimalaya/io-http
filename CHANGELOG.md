@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stopped `coroutine::http_redirect_follow` from following, or asking the host about, a redirect from an `https` request to another scheme, whatever the host would decide: a host answering `FollowWithAuth` to such a hop sent the next request and its `Authorization` and `Cookie` in clear. The 3xx stays the answer, as for an unsafe method.
 - Fixed the connection to a URL whose host is an IPv6 address: it goes to the address, not to its bracketed form.
 - Stopped reporting a 101 response reusable, its connection having gone to another protocol.
 - Stopped reporting reusable an HTTP/1.0 response carrying Transfer-Encoding, and a response carrying Transfer-Encoding beside Content-Length (RFC 9112 §6.1 and §6.3). A lone `identity` coding still counts as none.
