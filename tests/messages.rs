@@ -432,11 +432,15 @@ mod basic {
     use alloc::format;
 
     use io_http::rfc7617::basic::*;
-    use secrecy::ExposeSecret;
+    use secrecy::{ExposeSecret, SecretString};
+
+    fn basic(username: &str, password: &str) -> HttpAuthBasic {
+        HttpAuthBasic::new(username, SecretString::from(password)).unwrap()
+    }
 
     #[test]
     fn to_authorization_rfc_test_vector() {
-        let creds = HttpAuthBasic::new("Aladdin", "open sesame");
+        let creds = basic("Aladdin", "open sesame");
         assert_eq!(
             creds.to_authorization(),
             "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
@@ -445,13 +449,41 @@ mod basic {
 
     #[test]
     fn to_authorization_has_basic_prefix() {
-        let creds = HttpAuthBasic::new("user", "pass");
+        let creds = basic("user", "pass");
         assert!(creds.to_authorization().starts_with("Basic "));
+    }
+
+    /// The value is built at its exact size, so no reallocation left a
+    /// copy of the encoded credentials behind.
+    #[test]
+    fn to_authorization_is_sized_exactly() {
+        let value = basic("Aladdin", "open sesame").to_authorization();
+        assert_eq!(value.capacity(), value.len());
+    }
+
+    /// With room for the value, the buffer it is appended to is not
+    /// reallocated.
+    #[test]
+    fn write_authorization_fills_its_room() {
+        let creds = basic("user", "pass");
+        let mut out = Vec::with_capacity(creds.authorization_len());
+        let room = out.capacity();
+        creds.write_authorization(&mut out);
+        assert_eq!(out.capacity(), room);
+        assert_eq!(out, creds.to_authorization().as_bytes());
+    }
+
+    /// RFC 7617 §2: the user-id ends at the first colon, so a username
+    /// cannot hold one.
+    #[test]
+    fn username_with_colon_is_refused() {
+        let creds = HttpAuthBasic::new("a:b", SecretString::from("pass"));
+        assert_eq!(creds.err(), Some(HttpAuthBasicError::UsernameColon));
     }
 
     #[test]
     fn to_authorization_empty_password() {
-        let creds = HttpAuthBasic::new("user", "");
+        let creds = basic("user", "");
         let value = creds.to_authorization();
         let decoded = HttpAuthBasic::from_authorization(&value).unwrap();
         assert_eq!(decoded.username, "user");
@@ -460,7 +492,7 @@ mod basic {
 
     #[test]
     fn from_authorization_roundtrip() {
-        let original = HttpAuthBasic::new("user@example.com", "p@$$w0rd!");
+        let original = basic("user@example.com", "p@$$w0rd!");
         let header = original.to_authorization();
         let parsed = HttpAuthBasic::from_authorization(&header).unwrap();
         assert_eq!(parsed, original);
@@ -468,7 +500,7 @@ mod basic {
 
     #[test]
     fn from_authorization_colon_in_password() {
-        let original = HttpAuthBasic::new("user", "pa:ss:word");
+        let original = basic("user", "pa:ss:word");
         let parsed = HttpAuthBasic::from_authorization(&original.to_authorization()).unwrap();
         assert_eq!(parsed.username, "user");
         assert_eq!(parsed.password.expose_secret(), "pa:ss:word");
@@ -516,7 +548,7 @@ mod basic {
 
     #[test]
     fn debug_redacts_password() {
-        let creds = HttpAuthBasic::new("alice", "hunter2");
+        let creds = basic("alice", "hunter2");
         let debug = format!("{creds:?}");
         assert!(
             !debug.contains("hunter2"),

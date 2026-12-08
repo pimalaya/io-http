@@ -22,6 +22,15 @@ The `Debug` of a request and of a response SHALL redact the URL's userinfo and q
 - WHEN the response, its `HttpRedirect` and the well-known output of a probe answered with it are printed with `{:?}`
 - THEN neither `hunter2` nor `s3cr3t` appears, `other.example.com/x` does
 
+### Requirement: Basic credentials keep the password wrapped
+
+`HttpAuthBasic::new` SHALL take the password as a `SecretString` and SHALL refuse a username holding a colon with `HttpAuthBasicError::UsernameColon` (RFC 7617 §2). The `user:password` pair SHALL be built in a buffer of exact capacity wiped on drop, and `to_authorization` SHALL build its value at its exact size; `write_authorization` SHALL not reallocate a buffer holding `authorization_len` bytes of room.
+
+#### Scenario: A username holding a colon
+- GIVEN the username `a:b`
+- WHEN `HttpAuthBasic::new` builds credentials from it
+- THEN it fails with `UsernameColon`
+
 ### Requirement: Header lookups ignore case
 
 `HttpResponse::header` SHALL return the first header whose name matches, case-insensitively; response header names SHALL be stored lowercased.

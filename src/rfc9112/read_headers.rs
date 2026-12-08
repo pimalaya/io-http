@@ -39,7 +39,7 @@ pub const HTTP_DEFAULT_MAX_HEADERS_LEN: usize = 64 * 1024;
 pub const HTTP11_MAX_INTERIM_RESPONSES: usize = 8;
 
 /// Failure causes during the HTTP/1.X read-headers flow.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Http11HeadersReadError {
     /// The stream reached EOF before the head was complete.
     Eof,
