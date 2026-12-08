@@ -15,7 +15,7 @@ libfuzzer-sys = "0.4"
 url = "2.5"
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
 
 [[bin]]
 name = "response"
