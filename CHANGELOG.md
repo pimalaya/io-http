@@ -30,8 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `client` feature depends on `memchr` (no default features) for its byte searches, in place of a hand-written one.
 - Changed `HttpClientStd` to bound its reads with pimalaya-stream's `NetHost::set_read_timeout`, set from `read_timeout` beside the connect and write timeouts, instead of rewriting the timeout of each read; the deadlines are the same.
 - Raised the minimum supported Rust version from 1.89 to 1.92, the family's single MSRV, the threshold io-imap's and io-smtp's async clients need.
+- **BREAKING**: Followed io-free master: its modules by concern (`NetProfile` and `NetEndpoint` from `io_free::net::connect`), its named request params (a host reads `NetReadParams` and `NetWriteParams` by name) and its out-of-step mark per stream.
+- **BREAKING**: Made the `url` dependency optional, behind the new `url` feature, which `client` and `serde` imply: `rfc9110::request::HttpRequest`, the HTTP/1.0 and HTTP/1.1 serialisers and `rfc3986::path` need it. A build with no feature keeps the response types, the status codes, the challenges and the authorization helpers.
+
+  Without `url`, `rfc3986::redact::HttpUrlLog` parses no URL: an absolute URL is redacted whole, as any reference that is not a path.
+
+- Moved `rfc9112::read_headers` from the `client` feature to the new `connect` one, which `client` implies.
 
 ### Added
+
+- Added `rfc9112::connect::http11_connect`, the HTTP/1.1 `CONNECT` handshake opening a tunnel through a proxy, and its `Http11ConnectError`.
+
+  Moved from io-proxy's `http::connect::http_connect`: it reads the head with `http11_headers_read`, bounded to `HTTP_DEFAULT_MAX_HEADERS_LEN`, leaves the tunnel's bytes unread and authenticates with `HttpAuthBasic`, its one copy of the credentials handed to the host.
+
+- Added the `connect` feature, building the response head reader and `http11_connect` with io-free as their only added dependency, without `url` nor std.
 
 - Added `coroutine::HttpSend`, the exchange request of the API crates: a request, its `NetProfile` and a body bound up (`HttpSendParams`), an owned `Result<HttpResponse, HttpSendError>` back. `HttpStreamOpen`, `HttpStreamRead` and `HttpStreamClose` stream a body piece by piece. Together they form the `coroutine::Http` vocabulary, each forwarding as is through a layer and failing with a network error.
 - Added `layer::HttpLayer` and `layer::http_layer`, answering the `Http` vocabulary over the network requests: one connection per origin (scheme, host, port, profile), checked before reuse and reopened when the server closed it or refused reuse, TCP or TLS offering `http/1.1` from the URL.

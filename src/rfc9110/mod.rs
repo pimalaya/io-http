@@ -9,8 +9,11 @@
 //! [RFC 9110]: https://www.rfc-editor.org/rfc/rfc9110
 
 pub mod challenge;
+#[cfg(any(feature = "connect", feature = "url"))]
 pub(crate) mod chars;
 pub mod headers;
+#[cfg(feature = "url")]
+#[cfg_attr(docsrs, doc(cfg(feature = "url")))]
 pub mod request;
 pub mod response;
 #[cfg(feature = "client")]

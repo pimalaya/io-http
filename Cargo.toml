@@ -18,9 +18,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:io-free", "dep:memchr"]
-serde = ["dep:serde"]
+client = ["connect", "dep:memchr", "url"]
+connect = ["dep:io-free"]
+serde = ["dep:serde", "url"]
 std = ["client", "dep:pimalaya-stream", "pimalaya-stream/net"]
+url = ["dep:url"]
 
 [[example]]
 name = "std_http10"
@@ -61,7 +63,7 @@ memchr = { version = "2", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
-url = { version = "2.5", default-features = false }
+url = { version = "2.5", default-features = false, optional = true }
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }

@@ -14,7 +14,10 @@ use core::{pin::pin, time::Duration};
 
 use io_free::{
     io::Io,
-    net::{Handle, Net, NetEndpoint, NetError, NetOutput, NetProfile, NetYield},
+    net::{
+        Handle, Net, NetError, NetOutput, NetYield,
+        connect::{NetEndpoint, NetProfile},
+    },
     pump::{Pump, PumpState},
 };
 use io_http::{

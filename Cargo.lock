@@ -62,12 +62,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.104"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -357,7 +351,6 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#840cad1d32474b0dc03031ea3513a40468492d3c"
 
 [[package]]
 name = "io-http"
@@ -382,7 +375,6 @@ dependencies = [
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#c30ace1f904314ff47946179b6b1f188d5d35924"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -611,9 +603,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#f204308a3926049ab7270cb907726f9ce1cee745"
 dependencies = [
- "anyhow",
  "io-free",
  "io-proxy",
  "log",

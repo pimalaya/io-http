@@ -105,7 +105,7 @@ use io_free::{
     driver::Yielding,
     forward::{self, Forward},
     io::{AsIs, Io},
-    net::{NetError, NetFallible, NetProfile},
+    net::{NetError, NetFallible, connect::NetProfile},
     pump::Answer,
     vocab,
     vocab::{Request, Yields},

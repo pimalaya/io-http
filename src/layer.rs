@@ -67,7 +67,10 @@ use alloc::{
 use io_free::{
     buffer::ReadBufferNone,
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetIo, NetProfile},
+    net::{
+        Handle, NetError, NetIo,
+        connect::{NetEndpoint, NetProfile},
+    },
     pump::{Pump, PumpState},
 };
 use log::{debug, trace};

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use io_free::net::{NetError, NetProfile};
+use io_free::net::{NetError, connect::NetProfile};
 use io_http::{
     client::{HttpClient, error::HttpClientError, std::HttpClientStd},
     coroutine::{HttpSendError, HttpSendParams},

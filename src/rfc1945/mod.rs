@@ -13,6 +13,8 @@
 //!
 //! [RFC 1945]: https://www.rfc-editor.org/rfc/rfc1945
 
+#[cfg(feature = "url")]
+#[cfg_attr(docsrs, doc(cfg(feature = "url")))]
 pub mod request;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

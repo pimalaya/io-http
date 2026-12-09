@@ -10,7 +10,7 @@ The version-agnostic pieces around the exchanges: requests and responses (RFC 91
 
 ### Requirement: Debug output redacts secrets
 
-The `Debug` of a request and of a response SHALL redact the URL's userinfo and query values and the values of the sensitive headers, show a `Location` header as `HttpUrlLog` shows it (a path starting with a single `/` keeping its path, any other relative reference redacted whole), and print a body as its length. The `Debug` of `HttpRedirect` and of `HttpWellKnownOutput` SHALL show their URL redacted the same way, their fields keeping it whole. Bearer and basic credentials SHALL keep their secret in a `SecretString`, redacted from their `Debug`.
+The `Debug` of a request and of a response SHALL redact the URL's userinfo and query values and the values of the sensitive headers, show a `Location` header as `HttpUrlLog` shows it (a path starting with a single `/` keeping its path, any other relative reference redacted whole), and print a body as its length. Without the `url` feature, `HttpUrlLog` SHALL parse no URL: an absolute URL SHALL be redacted whole, as any reference that is not a path. The `Debug` of `HttpRedirect` and of `HttpWellKnownOutput` SHALL show their URL redacted the same way, their fields keeping it whole. Bearer and basic credentials SHALL keep their secret in a `SecretString`, redacted from their `Debug`.
 
 #### Scenario: A response setting a cookie
 - GIVEN a response with `Set-Cookie: sid=abc123` and a token in its body
@@ -21,6 +21,11 @@ The `Debug` of a request and of a response SHALL redact the URL's userinfo and q
 - GIVEN a `302` to `https://alice:hunter2@other.example.com/x?token=s3cr3t`
 - WHEN the response, its `HttpRedirect` and the well-known output of a probe answered with it are printed with `{:?}`
 - THEN neither `hunter2` nor `s3cr3t` appears, `other.example.com/x` does
+
+#### Scenario: An absolute URL without the url feature
+- GIVEN io-http built without `url`
+- WHEN `HttpUrlLog("https://alice:hunter2@example.com/x")` is shown
+- THEN it reads `[REDACTED]`
 
 ### Requirement: Basic credentials keep the password wrapped
 

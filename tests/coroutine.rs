@@ -21,7 +21,7 @@ use alloc::sync::Arc;
 use io_free::{
     buffer::ReadBufferNone,
     io::Io,
-    net::{NetError, NetProfile},
+    net::{NetError, connect::NetProfile},
     pump::{Pump, PumpState},
     vocab,
 };
@@ -640,7 +640,7 @@ mod well_known {
     use io_free::{
         buffer::ReadBufferNone,
         io::Io,
-        net::{Net, NetEndpoint},
+        net::{Net, connect::NetEndpoint},
         pump::{Pump, PumpState},
     };
     use io_http::{

@@ -21,8 +21,10 @@ use io_free::{
     buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{
-        Handle, Net, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetRead,
-        NetTlsUpgrade, NetWrite, NetYield,
+        Handle, Net, NetError, NetOutput, NetRead, NetReadParams, NetWrite, NetWriteParams,
+        NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint},
+        tls::NetTlsUpgrade,
     },
     pump::{Answer, Pump, PumpState},
 };
@@ -193,7 +195,7 @@ impl TokioHost {
                     Err(err) => answer.fail::<NetConnect>(NetError::failed(err)),
                 }
             }
-            NetYield::Read((handle, timeout)) => {
+            NetYield::Read(NetReadParams { handle, timeout }) => {
                 let Some(stream) = self.stream(handle) else {
                     return answer.fail::<NetRead>(unknown());
                 };
@@ -216,7 +218,7 @@ impl TokioHost {
                     Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                 }
             }
-            NetYield::Write((handle, bytes)) => {
+            NetYield::Write(NetWriteParams { handle, bytes }) => {
                 let Some(stream) = self.stream(handle) else {
                     return answer.fail::<NetWrite>(unknown());
                 };

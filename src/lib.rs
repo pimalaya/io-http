@@ -12,6 +12,12 @@
 //! and the `std` feature ships a ready-made blocking client for callers
 //! who just want a working one.
 //!
+//! Below `client`, two features stand alone: `url` gates what holds a
+//! parsed URL (requests, their serialisers, URL building), and `connect`
+//! gates the response head reader and the `CONNECT` tunnel handshake,
+//! which need neither, so that a host opening tunnels pulls no URL parser.
+//! `client` implies both.
+//!
 //! ## Layout: one folder per RFC
 //!
 //! io-http covers HTTP in general; today HTTP/1.0 and HTTP/1.1 are
@@ -25,8 +31,8 @@
 //! output common to both exchanges. [`rfc1945`] implements the HTTP/1.0
 //! wire protocol and [`rfc9112`] the HTTP/1.1 one: each ships its
 //! request serialiser and exchange, and HTTP/1.1 adds the response-head
-//! reader plus two chunked transfer-coding decoders (whole-body and
-//! streaming).
+//! reader, the `CONNECT` tunnel handshake through a proxy, plus two
+//! chunked transfer-coding decoders (whole-body and streaming).
 //!
 //! Around the wire protocols, [`rfc6750`] and [`rfc7617`] provide the
 //! bearer and basic authorization header helpers, with secrets

@@ -16,7 +16,7 @@ use arbitrary::Arbitrary;
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     io::Io,
-    net::{Handle, Net, NetOutput, NetYield},
+    net::{Handle, Net, NetOutput, NetReadParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -122,7 +122,7 @@ fn run<F: Future>(coroutine: F, reads: &[&[u8]]) -> F::Output {
                 answer,
             } => answer.reply(NetOutput::Write(Ok(()))),
             PumpState::Yielded {
-                request: NetYield::Read((handle, _)),
+                request: NetYield::Read(NetReadParams { handle, .. }),
                 mut answer,
             } => {
                 let mut rest: &[u8] = match reads.next() {

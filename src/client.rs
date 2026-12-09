@@ -80,7 +80,7 @@ pub const IO: Io<Http> = Io::new();
 /// [`HttpRedirect`]: crate::rfc9110::send::HttpRedirect
 /// [`HttpLayer`]: crate::layer::HttpLayer
 /// [`HttpClientStd`]: crate::client::std::HttpClientStd
-/// [`NetProfile`]: io_free::net::NetProfile
+/// [`NetProfile`]: io_free::net::connect::NetProfile
 pub trait HttpClient {
     /// Runs a coroutine over [`Http`] to completion, answering its
     /// requests against the transport.

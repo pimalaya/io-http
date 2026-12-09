@@ -9,7 +9,7 @@ use core::fmt;
 use alloc::{string::String, vec::Vec};
 
 use crate::rfc9110::{headers::HttpHeadersDebug, status::HttpStatusCode};
-#[cfg(feature = "client")]
+#[cfg(feature = "connect")]
 use crate::{
     rfc1945::version::HTTP_10,
     rfc9110::headers::{HTTP_CONNECTION, HTTP_CONTENT_LENGTH, HTTP_TRANSFER_ENCODING},
@@ -40,7 +40,7 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "connect")]
     /// The elements of every header matching `name`, split on commas.
     pub(crate) fn header_list(&self, name: &str) -> impl Iterator<Item = &str> + Clone {
         self.headers
@@ -71,7 +71,7 @@ impl HttpResponse {
         Ok(len)
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "connect")]
     /// Whether the server lets the connection be reused (RFC 9112 §9.3):
     /// never after `Connection: close`, and over HTTP/1.0 only after
     /// `Connection: keep-alive`.
@@ -119,7 +119,7 @@ impl fmt::Debug for HttpResponse {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "connect")]
 /// Incremental builder for [`HttpResponse`].
 #[derive(Clone)]
 pub(crate) struct HttpResponseBuilder {
@@ -128,7 +128,7 @@ pub(crate) struct HttpResponseBuilder {
     pub(crate) headers: Vec<(String, String)>,
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "connect")]
 impl HttpResponseBuilder {
     pub(crate) fn header(&mut self, name: &str, value: &[u8]) {
         let value = String::from_utf8_lossy(value).into_owned();
@@ -145,7 +145,7 @@ impl HttpResponseBuilder {
     }
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "connect")]
 impl Default for HttpResponseBuilder {
     fn default() -> Self {
         Self {
@@ -156,7 +156,7 @@ impl Default for HttpResponseBuilder {
     }
 }
 
-#[cfg(all(test, feature = "client"))]
+#[cfg(all(test, feature = "connect"))]
 mod tests {
     use alloc::vec;
 

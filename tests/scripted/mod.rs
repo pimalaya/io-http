@@ -16,8 +16,10 @@ use core::{future::Future, pin::pin, time::Duration};
 use io_free::{
     buffer::{HostBuffers, ReadBuffers},
     net::{
-        Handle, Net, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetOutput, NetRead,
-        NetTlsUpgrade, NetWrite, NetYield,
+        Handle, Net, NetClose, NetError, NetOutput, NetRead, NetReadParams, NetWrite,
+        NetWriteParams, NetYield,
+        connect::{NetConnect, NetConnectTo, NetEndpoint},
+        tls::NetTlsUpgrade,
     },
     pump::{Pump, PumpState},
 };
@@ -106,11 +108,11 @@ pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
     let mut connects = 0;
 
     let run = host(coroutine, |ask, written| {
-        if let NetYield::Write((_, bytes)) = &ask
+        if let NetYield::Write(params) = &ask
             && let Some(Step::Write(expected)) = steps.peek()
         {
-            pending.extend_from_slice(bytes);
-            written.extend_from_slice(bytes);
+            pending.extend_from_slice(&params.bytes);
+            written.extend_from_slice(&params.bytes);
             assert!(
                 expected.starts_with(&pending),
                 "unexpected write {}",
@@ -126,8 +128,8 @@ pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
         }
 
         match (ask, steps.next()) {
-            (NetYield::Write((_, bytes)), Some(Step::AnyWrite)) => {
-                written.extend_from_slice(&bytes);
+            (NetYield::Write(params), Some(Step::AnyWrite)) => {
+                written.extend_from_slice(&params.bytes);
                 Answer::Write(Ok(()))
             }
             (NetYield::Read(_), Some(Step::Read(bytes))) => Answer::Read(bytes.to_vec()),
@@ -141,8 +143,8 @@ pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
                 Answer::Close(Ok(()))
             }
             (NetYield::Read(_), Some(Step::Fail(err))) => Answer::Fail(err),
-            (NetYield::Read((_, timeout)), Some(Step::TimedOut(expected))) => {
-                assert_eq!(timeout, expected, "unexpected read timeout");
+            (NetYield::Read(params), Some(Step::TimedOut(expected))) => {
+                assert_eq!(params.timeout, expected, "unexpected read timeout");
                 Answer::Fail(NetError::TimedOut)
             }
             (NetYield::Write(_), Some(Step::Fail(err))) => Answer::Fail(err),
@@ -222,7 +224,7 @@ pub fn run_with<'r, F: Future>(
     let output = loop {
         match pump.resume() {
             PumpState::Yielded {
-                request: NetYield::Write((_, bytes)),
+                request: NetYield::Write(NetWriteParams { bytes, .. }),
                 answer,
             } => {
                 largest_write = largest_write.max(bytes.len());
@@ -235,7 +237,7 @@ pub fn run_with<'r, F: Future>(
                 answer.reply(NetOutput::Write(Ok(())));
             }
             PumpState::Yielded {
-                request: NetYield::Read((handle, _)),
+                request: NetYield::Read(NetReadParams { handle, .. }),
                 mut answer,
             } if opts.fixed_buffer.is_some() => {
                 if carried.is_empty() {
@@ -253,7 +255,7 @@ pub fn run_with<'r, F: Future>(
                 }
             }
             PumpState::Yielded {
-                request: NetYield::Read((handle, _)),
+                request: NetYield::Read(NetReadParams { handle, .. }),
                 mut answer,
             } => {
                 let mut rest = next();
@@ -322,12 +324,13 @@ fn host<F: Future>(
         };
 
         let handle = match &request {
-            NetYield::Read((handle, _)) | NetYield::Close(handle) => Some(*handle),
+            NetYield::Read(params) => Some(params.handle),
+            NetYield::Close(handle) => Some(*handle),
             _ => None,
         };
 
-        if let NetYield::Write((_, bytes)) = &request {
-            largest_write = largest_write.max(bytes.len());
+        if let NetYield::Write(params) = &request {
+            largest_write = largest_write.max(params.bytes.len());
         }
 
         let kind = describe(&request);
@@ -382,7 +385,7 @@ fn host<F: Future>(
 
 fn describe(ask: &NetYield) -> String {
     match ask {
-        NetYield::Write((_, bytes)) => format!("Write({})", show(bytes)),
+        NetYield::Write(params) => format!("Write({})", show(&params.bytes)),
         NetYield::Read(_) => String::from("Read"),
         NetYield::Connect(connect) => format!("Connect({connect:?})"),
         NetYield::TlsUpgrade(_) => String::from("TlsUpgrade"),

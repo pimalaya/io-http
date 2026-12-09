@@ -86,6 +86,7 @@ mod challenge {
     }
 }
 
+#[cfg(feature = "url")]
 mod request {
     use alloc::format;
 
@@ -229,6 +230,7 @@ mod response {
 
     /// A location, absolute or relative, keeps its host and path but not
     /// its userinfo nor its query values.
+    #[cfg(feature = "url")]
     #[test]
     fn debug_redacts_the_location_userinfo_and_query() {
         let locations = [
@@ -313,6 +315,7 @@ mod status {
     }
 }
 
+#[cfg(feature = "url")]
 mod http11_request {
     use alloc::{format, string::String};
 
@@ -559,6 +562,7 @@ mod basic {
     }
 }
 
+#[cfg(feature = "url")]
 mod path {
     use io_http::rfc3986::path::*;
 
@@ -653,6 +657,7 @@ mod redact {
 
     use io_http::rfc3986::redact::*;
 
+    #[cfg(feature = "url")]
     const SECRETS: [&str; 4] = ["alice", "hunter2", "s3cr3t", "frag"];
 
     fn shown(reference: &str) -> (String, String) {
@@ -660,6 +665,7 @@ mod redact {
         (log.to_string(), format!("{log:?}"))
     }
 
+    #[cfg(feature = "url")]
     #[test]
     fn userinfo_query_values_and_fragment_redacted() {
         let url = "https://alice:hunter2@example.com:8443/a/b?token=s3cr3t&page=2&bare#frag";
@@ -675,11 +681,29 @@ mod redact {
         }
     }
 
+    #[cfg(feature = "url")]
     #[test]
     fn url_without_secrets_kept() {
         let (display, debug) = shown("http://example.com/a/b");
         assert_eq!(display, "http://example.com/a/b");
         assert_eq!(debug, "\"http://example.com/a/b\"");
+    }
+
+    /// Without the `url` feature an absolute URL parses as nothing, so it is
+    /// redacted whole, never shown.
+    #[cfg(not(feature = "url"))]
+    #[test]
+    fn absolute_url_redacted_whole_without_url() {
+        let urls = [
+            "https://alice:hunter2@example.com:8443/a/b?token=s3cr3t#frag",
+            "http://example.com/a/b",
+        ];
+
+        for url in urls {
+            let (display, debug) = shown(url);
+            assert_eq!(display, "[REDACTED]");
+            assert_eq!(debug, "\"[REDACTED]\"");
+        }
     }
 
     #[test]

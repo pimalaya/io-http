@@ -44,7 +44,7 @@ This library is composed of 3 feature-gated layers:
 | [7617] | Basic authentication: carry a base64-encoded username and password pair in the authorization header   |
 | [8615] | Well-known discovery: probe the reserved well-known path of an origin and surface the redirect target |
 | [9110] | HTTP semantics: the version-agnostic request, response, status code and authentication challenge model shared by every wire format |
-| [9112] | HTTP/1.1: send a request and receive its response, including chunked bodies, both whole and streamed  |
+| [9112] | HTTP/1.1: send a request and receive its response, including chunked bodies, both whole and streamed, and open a `CONNECT` tunnel through a proxy (`connect` feature) |
 | [SSE]  | Server-sent events (WHATWG HTML Living Standard): decode an event stream one event at a time          |
 
 [1945]: https://www.rfc-editor.org/rfc/rfc1945

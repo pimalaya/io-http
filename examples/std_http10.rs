@@ -24,7 +24,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, Net, NetOutput, NetYield},
+    net::{Handle, Net, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -68,11 +68,11 @@ fn main() {
                     request,
                     mut answer,
                 } => match request {
-                    NetYield::Write((_, bytes)) => {
+                    NetYield::Write(NetWriteParams { bytes, .. }) => {
                         stream.write_all(&bytes).unwrap();
                         answer.reply(NetOutput::Write(Ok(())));
                     }
-                    NetYield::Read((handle, _)) => {
+                    NetYield::Read(NetReadParams { handle, .. }) => {
                         let n = stream.read(answer.spare(handle).unwrap()).unwrap();
                         answer.filled(handle, n);
                     }
