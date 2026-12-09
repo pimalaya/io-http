@@ -395,6 +395,10 @@ fn describe(ask: &NetYield) -> String {
         NetYield::Open(open) => format!("Open({open:?})"),
         NetYield::TlsUpgrade(_) => String::from("TlsUpgrade"),
         NetYield::Close(handle) => format!("Close({handle:?})"),
+        NetYield::TlsAccept(_) => String::from("TlsAccept"),
+        NetYield::Bind(_) => String::from("Bind"),
+        NetYield::SendTo(_) => String::from("SendTo"),
+        NetYield::Wait(_) => String::from("Wait"),
     }
 }
 

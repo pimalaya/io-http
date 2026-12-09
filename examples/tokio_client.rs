@@ -179,6 +179,10 @@ mod net {
                     let err = io::Error::other("the layer never upgrades a stream");
                     answer.fail::<NetTlsUpgrade>(NetError::failed(err));
                 }
+                NetYield::TlsAccept(_)
+                | NetYield::Bind(_)
+                | NetYield::SendTo(_)
+                | NetYield::Wait(_) => unreachable!("HTTP asks no server or datagram request"),
             }
         }
     }
