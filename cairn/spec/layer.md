@@ -135,12 +135,12 @@ An exchange failing on its connection SHALL close it. When the host interrupted 
 
 ### Requirement: An application holding only the network group
 
-`http_layer` SHALL run a coroutine over `Http`, pinned by its caller, inside a coroutine over any vocabulary holding io-free's network requests, its reads going to the host's own buffers, and `HttpLayer` SHALL outlive it so that its connections serve the next run. `HttpLayer::answer` SHALL answer one request of `Http`, for a host writing its own loop.
+`http_layer` SHALL run a coroutine over `Http`, pinned by its caller, inside a coroutine over any vocabulary holding io-free's network requests, an `app!` catalogue's included, its reads going to the host's own buffers, and `HttpLayer` SHALL outlive it so that its connections serve the next run. `HttpLayer::answer` SHALL answer one request of `Http`, for a host writing its own loop.
 
-#### Scenario: Three runs on a real host
-- GIVEN an application vocabulary holding only the network group, answered by `NetHost`, and a loopback server keeping its first connection for two requests then closing it
-- WHEN three runs of the layer each send a request
-- THEN the first two share one connection and the third opens another
+#### Scenario: Two runs on a catalogue
+- GIVEN an `app!` catalogue whose net module keeps its connection alive
+- WHEN two runs lent one layer each send a request to one origin
+- THEN they share one connection
 
 ### Requirement: The host stamps the profile
 
@@ -187,9 +187,18 @@ A coroutine of the API crates SHALL ask its exchanges with the default `NetProfi
 
 ### Requirement: A failure of the exchange is found in any error chain
 
-`coroutine::http_send_error` SHALL give the `HttpSendError` found in an error or its source chain, an `HttpClientError` met on the way answering with its own `http_send_error` (its `Send`, or the chain of its `Transport`), and SHALL give `None` for a refused request (`is_refused`) and for a chain holding no exchange error. The errors of the API crates SHALL call it, handing it the inner error of a transparent variant.
+`coroutine::http_send_error` SHALL give the `HttpSendError` found in an error or its source chain, an `HttpClientError` met on the way answering with its own `http_send_error` (its `Send`), and SHALL give `None` for a refused request (`is_refused`) and for a chain holding no exchange error. The errors of the API crates SHALL call it, handing it the inner error of a transparent variant.
 
-#### Scenario: Behind a transport box
-- GIVEN an API error holding an `HttpClientError::Transport` boxing a `Net(Eof)`
+#### Scenario: Behind a client error
+- GIVEN an API error holding an `HttpClientError::Send` of a `Net(Eof)`
 - WHEN the walk runs on it
 - THEN it gives the `Net` error, while a refused `UrlMissingHost` in the same place gives `None`
+
+### Requirement: A connection left out of step is reopened
+
+A reused connection on which io-free refused the request, a dropped run having left it out of step (`NetError::Failed` holding `NetOutOfStep`, refused unseen by the host before any byte went), SHALL be closed and the request sent on a new connection whatever its method. The refusal of the probe's read SHALL find the connection closed alike, so that a marked connection is never handed to an exchange.
+
+#### Scenario: A POST after a dropped run
+- GIVEN the probe off, and a run dropped mid-exchange on a second origin after it reused the idle connection of the first
+- WHEN a POST goes to the first origin
+- THEN the layer closes the marked connection, opens another and the POST is answered there

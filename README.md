@@ -2,11 +2,11 @@
 
 HTTP client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 3 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std-compatible `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere (`client` feature, enabled by default)
-- Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own, and the `HttpClient` trait pair such a host implements (`client` feature)
-- High-level **std client**: the layer over a blocking network host, opening TCP and TLS connections for you; the application picks the TLS provider on pimalaya-stream (`std` feature, enabled by default)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere
+- Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own
+- High-level **commands**: `HttpRun` and `HttpRunAsync`, io-free's runners extended with the HTTP commands, called on the application's `app!` catalogue; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -29,10 +29,10 @@ This library is composed of 3 feature-gated layers:
 - **Streaming**: bodies and server-sent events consumed piece by piece as they arrive, never held whole.
 - **Authentication**: basic and bearer authorization values, credentials redacted from logs.
 - **Query parameters**: a parameter struct flattened into URL query pairs through serde, refused when it cannot be (`serde` feature).
-- **Std client**: blocking client on pimalaya-stream, with TLS via the provider the application enables there (Rustls with ring or aws-lc, or Native TLS).
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, whatever its net module.
 
 > [!TIP]
-> I/O HTTP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-http/latest/features).
+> I/O HTTP is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers and the URL parser. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-http/latest/features).
 
 ## RFC coverage
 
@@ -57,6 +57,24 @@ This library is composed of 3 feature-gated layers:
 [SSE]: https://html.spec.whatwg.org/multipage/server-sent-events.html
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `HttpRun` on it, lending each an `HttpLayer` that keeps the connections from command to command:
+
+```rust,ignore
+use io_http::{client::HttpRun, layer::HttpLayer, rfc9110::request::HttpRequest};
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+}
+
+let mut app = App::new(&config);
+let mut layer = HttpLayer::default();
+
+let response = app.http_send(&mut layer, HttpRequest::get(url))?;
+let again = app.http_send(&mut layer, HttpRequest::get(other_url))?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `HttpRunAsync`, each a `Send` future.
 
 See documentation at [docs.rs](https://docs.rs/io-http/latest/io_http).
 

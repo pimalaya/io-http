@@ -9,8 +9,8 @@
 //! read, write, close) instead of performing I/O itself: the host owns
 //! the sockets and answers the requests, whatever the runtime (blocking,
 //! async, in-memory tests). The `client` feature gates the coroutines,
-//! and the `std` feature ships a ready-made blocking client for callers
-//! who just want a working one.
+//! the layer and the commands an application runs on its io-free
+//! catalogue; the crate builds no host of its own.
 //!
 //! Below `client`, two features stand alone: `url` gates what holds a
 //! parsed URL (requests, their serialisers, URL building), and `connect`
@@ -62,15 +62,19 @@
 //!
 //! [`sse`] parses W3C Server-Sent Events frames (a WHATWG HTML Living
 //! Standard, not an RFC, hence its own name), fed with the pieces of a
-//! streamed body. The [`client`] module holds the `HttpClient` trait pair
-//! an application implements on its own host (`client` feature, no std),
-//! and the blocking client of the `std` feature: the layer over
-//! pimalaya-stream's network host.
+//! streamed body.
+//!
+//! ## Commands
+//!
+//! The [`client`] module extends io-free's `Run` and `RunAsync` with
+//! io-http's commands (`HttpRun`, `HttpRunAsync`): an application lends
+//! an [`HttpLayer`] to each command run on its `app!` catalogue, its
+//! connections kept for the next, and reads event streams the same way.
 //!
 //! ## Conventions
 //!
-//! The crate is no_std with alloc; std only enters behind the `std`
-//! feature. Public items carry the version-agnostic `Http` prefix when
+//! The crate is no_std with alloc, whatever the features. Public items
+//! carry the version-agnostic `Http` prefix when
 //! they belong to the shared semantics, and the version-scoped
 //! `Http10` / `Http11` prefix when they are tied to a wire format; the
 //! `Sse` family keeps its own deliberate namespace. Logging follows
@@ -79,10 +83,9 @@
 //!
 //! [`HttpSend`]: coroutine::HttpSend
 //! [`HttpRedirectDecide`]: coroutine::HttpRedirectDecide
+//! [`HttpLayer`]: layer::HttpLayer
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

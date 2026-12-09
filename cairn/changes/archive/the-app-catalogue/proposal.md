@@ -1,7 +1,7 @@
 ---
 cairn: change
 id: the-app-catalogue
-status: active
+status: landed
 created: 2026-12-09
 ---
 
@@ -25,8 +25,17 @@ First half, this pass:
 
 Second half, once io-free's phase 2 lands: client/std.rs and the pimalaya-stream dependency removed, `HttpRun` and `HttpRunAsync` generated with io-free's extension-trait macro, the git pin moved to io-free master holding 17b1daf.
 
+Second half, as it landed (io-free master dabf772):
+
+- `HttpRun` and `HttpRunAsync` are bound by io-free's `NetIo`, not by an io-http capability trait: the commands run the layer and the HTTP/1.0 exchange over the network requests, which is all they ask. The session value passed from command to command is the `HttpLayer` itself, already a no_std value holding the connections, lent as `&mut`. Commands: `http_send(layer, request)`, `http_send_with(layer, params)`, `http10_send(params)`, `http_sse_open`, `http_sse_read`, `http_sse_close`, `http_connections_close(layer)`.
+- The event stream held the client; it becomes `client::sse::SseStream`, a value with `open`, `read` and `close` coroutines over a lent layer, and loses its `Iterator`. `HttpClientError` loses `Transport` and `Http11Send`, which nothing in io-http produces any more.
+- The read deadline (`HTTP_READ_TIMEOUT`, `read_timeout`) and the `Debug` hiding the host's settings go with the client: deadlines and TLS belong to the net module's view.
+- io-free's out-of-step mark per stream reaches the layer in one case the first half missed: a run dropped after it reused an idle connection leaves that connection marked in the pool. With the probe on, the probe's refused read already finds it closed; with the probe off, the refused write of a non-safe request failed with the refusal. The layer now reopens on a `NetOutOfStep` refusal whatever the method, nothing having been written.
+- io-http never depends on io-free-hosts, not even for tests (io-free-hosts depends on io-http for `http11_connect`, and a dev cycle builds two io-http): the tests run the commands on test catalogues over a scripted net module, and the two examples using the client write their own net module (blocking with rustls, tokio with tokio-rustls).
+
 ## Consumers
 
 - The API crates (io-jmap, io-webdav, io-msgraph, io-gmail, io-gcal, io-gpeople, io-gtasks, io-oauth, io-pim-discovery) ask `client` (or `std`), which keeps `url`: no change for them. Checked against this tree with `--no-default-features` and with `client`: their io-http use compiles; io-msgraph and io-pim-discovery fail only on io-free paths of their own (`net::NetProfile`, `net::NetConnect`), the re-pin pass's.
 - A crate building io-http with `default-features = false` and no feature loses `HttpRequest`, its serialisers and `http_url_build`: none in the family does.
 - io-free-hosts' net module depends on io-http with `default-features = false, features = ["connect"]` and calls `http11_connect`.
+- Second half: every API crate's manifest names `io-http/std` in its own `std` feature, and Cargo refuses to resolve a dependency feature that no longer exists whatever features are asked, so each crate fails to resolve until its own pass drops that entry with its std client; io-oauth's does the same to io-webdav and the four Google crates through their git dependency on it. With the entry dropped (checked on copies, `--lib --no-default-features --features client`, io-oauth patched to its copy), io-jmap, io-webdav, io-gmail, io-gcal, io-gpeople, io-gtasks and io-oauth compile against this tree; io-msgraph and io-pim-discovery still fail only on their own io-free paths. Their tests need their pimalaya-stream dev-dependency, whose io-proxy does not build on io-free master: their own pass. None names `HttpClientError::Transport`, `Http11Send` or `client::IO`; io-jmap, io-msgraph and io-gmail import `HTTP_READ_TIMEOUT` in their std-gated connect module only.

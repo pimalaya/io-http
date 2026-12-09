@@ -6,7 +6,7 @@ status: current
 
 # Packaging
 
-Which cargo feature builds what. `client` gates the coroutines, the layer and the client traits, `std` the blocking client on pimalaya-stream; below `client`, `connect` and `url` each build alone.
+Which cargo feature builds what. `client` gates the coroutines, the layer and the commands; below `client`, `connect` and `url` each build alone. No feature builds a host.
 
 ### Requirement: CONNECT builds without a URL parser
 
@@ -16,3 +16,12 @@ The `connect` feature SHALL build `http11_connect`, `http11_headers_read` and th
 - GIVEN a crate depending on io-http with `default-features = false, features = ["connect"]`
 - WHEN it builds
 - THEN neither `url` nor its dependencies are in its graph, and `http11_connect` is there
+
+### Requirement: No host in the crate
+
+io-http SHALL have no `std` feature and no dependency building a host (sockets, TLS, proxy): the crate SHALL stay no_std whatever its features, and its defaults SHALL be `["client"]`. Its tests SHALL run the commands on test catalogues over scripted modules, never on io-free-hosts, which depends on io-http.
+
+#### Scenario: An application on io-free-hosts
+- GIVEN an application whose catalogue names io-free-hosts' net module
+- WHEN it builds with io-http
+- THEN one io-http is in its graph, io-free-hosts' `CONNECT` and the commands sharing it

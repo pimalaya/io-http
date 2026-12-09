@@ -1,337 +1,279 @@
-//! # Std client
+//! # Commands
 //!
-//! Tests for the std client against loopback servers.
+//! The commands of `HttpRun` and `HttpRunAsync` on test catalogues over a
+//! scripted net module: the layer lent from command to command, HTTP/1.0
+//! on a connection of its own, connections closed on demand, and an idle
+//! connection a dropped run left out of step.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
+
+mod scripted;
 
 use std::{
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-    thread,
-    time::Duration,
+    future::Future,
+    panic::{self, AssertUnwindSafe},
+    pin::pin,
+    task::{Context, Poll, Waker},
 };
 
-use io_free::net::{NetError, connect::NetProfile};
-use io_http::{
-    client::{HttpClient, error::HttpClientError, std::HttpClientStd},
-    coroutine::{HttpSendError, HttpSendParams},
-    rfc9110::request::HttpRequest,
+use io_free::{
+    net::{
+        Handle, NetError,
+        connect::{NetEndpoint, NetProfile},
+    },
+    run::Run,
 };
-use pimalaya_stream::{
-    net::NetHost,
-    proxy::{Proxy, ProxyAuth},
-    tls::Tls,
+use io_http::{
+    client::{HttpRun, HttpRunAsync, error::HttpClientError},
+    coroutine::{HttpSendError, HttpSendParams},
+    layer::HttpLayer,
+    rfc9110::request::HttpRequest,
 };
 use url::Url;
 
-/// Reads up to the end of a request head, `None` once the client closed.
-fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut request = Vec::new();
-    let mut byte = [0];
+use crate::scripted::Step;
 
-    while !request.ends_with(b"\r\n\r\n") {
-        match stream.read(&mut byte).unwrap() {
-            1 => request.push(byte[0]),
-            _ => return None,
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+mod blocking {
+    io_free::app! {
+        net: crate::scripted::net;
+    }
+}
+
+mod futures {
+    io_free::app_async! {
+        net: crate::scripted::net;
+    }
+}
+
+fn get(url: &str) -> HttpRequest {
+    HttpRequest::get(Url::parse(url).unwrap())
+}
+
+fn tcp(host: &str) -> Step<'static> {
+    let host = host.into();
+    Step::Connect(NetEndpoint::Tcp { host, port: 80 })
+}
+
+fn alive() -> Step<'static> {
+    Step::TimedOut(Some(core::time::Duration::ZERO))
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
         }
     }
-
-    Some(request)
 }
 
-fn client() -> HttpClientStd {
-    HttpClientStd::new(NetHost::new(Tls::default(), Proxy::None))
-}
-
-fn listen() -> (TcpListener, Url) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    (listener, url)
-}
-
+/// Two commands lent one layer share its connection, the second checking
+/// it alive first; an `https` connection offers `http/1.1` through ALPN.
 #[test]
-fn send_reuses_its_connection() {
-    let (listener, url) = listen();
+fn send_keeps_the_connection_from_command_to_command() {
+    let mut app = blocking::App::new(&());
+    let mut layer = HttpLayer::default();
 
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+    app.modules.net.script([
+        Step::Connect(NetEndpoint::Tls {
+            host: "example.com".into(),
+            port: 443,
+            alpn: vec!["http/1.1".into()],
+        }),
+        Step::AnyWrite,
+        Step::Read(OK),
+        alive(),
+        Step::AnyWrite,
+        Step::Read(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes"),
+    ]);
 
-        for body in ["one", "two"] {
-            read_head(&mut stream).unwrap();
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}");
-            stream.write_all(response.as_bytes()).unwrap();
-        }
-    });
+    let one = app.http_send(&mut layer, get("https://example.com/a"));
+    let two = app.http_send(&mut layer, get("https://example.com/b"));
 
-    let mut client = client();
-    let one = client.send(HttpRequest::get(url.clone())).unwrap();
-    let two = client.send(HttpRequest::get(url)).unwrap();
-
-    assert_eq!(one.body, b"one");
-    assert_eq!(two.body, b"two");
-    server.join().unwrap();
+    assert_eq!(one.unwrap().body, b"ok");
+    assert_eq!(two.unwrap().body, b"yes");
+    assert_eq!(app.modules.net.connects.len(), 1);
+    app.modules.net.done();
 }
 
+/// HTTP/1.0 opens a connection of its own with the profile of its params,
+/// beside the idle one of the layer, and closes it after the response,
+/// kept alive or not.
 #[test]
-fn send_fails_on_a_silent_server() {
-    let (listener, url) = listen();
+fn http10_send_opens_and_closes_a_connection_of_its_own() {
+    let mut app = blocking::App::new(&());
+    let mut layer = HttpLayer::default();
 
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        read_head(&mut stream).unwrap();
-        read_head(&mut stream)
-    });
+    app.modules.net.script([
+        tcp("example.com"),
+        Step::AnyWrite,
+        Step::Read(OK),
+        tcp("example.com"),
+        Step::Write(b"GET / HTTP/1.0\r\ncontent-length: 0\r\n\r\n"),
+        Step::Read(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"),
+        Step::Close(Handle(1)),
+    ]);
 
-    let mut client = client();
-    client.read_timeout = Some(Duration::from_millis(100));
+    app.http_send(&mut layer, get("http://example.com/a"))
+        .unwrap();
 
-    match client.send(HttpRequest::get(url)) {
-        Err(HttpClientError::Send(HttpSendError::Net(NetError::TimedOut))) => {}
-        other => panic!("expected TimedOut, got {other:?}"),
-    }
-
-    drop(client);
-    assert_eq!(server.join().unwrap(), None);
-}
-
-/// A server accepting the connection and never answering the ClientHello
-/// fails the request once the read timeout passed, set after the client
-/// was built: the handshake is bounded as the reads are.
-#[test]
-fn send_fails_on_a_silent_tls_server_at_the_read_timeout() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
-
-    thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_secs(30));
-        drop(stream);
-    });
-
-    let (done, wait) = mpsc::channel();
-
-    thread::spawn(move || {
-        let mut client = client();
-        client.read_timeout = Some(Duration::from_millis(100));
-        let _ = done.send(client.send(HttpRequest::get(url)));
-    });
-
-    let sent = wait.recv_timeout(Duration::from_secs(2));
-    let sent = sent.expect("send still blocked 2 s past a 100 ms read timeout");
-
-    match sent {
-        Err(HttpClientError::Send(HttpSendError::Connect(NetError::TimedOut))) => {}
-        other => panic!("expected TimedOut, got {other:?}"),
-    }
-}
-
-/// A server that stops reading fails a large request once the read
-/// timeout passed: the write is bounded as the reads are.
-#[test]
-fn send_fails_on_a_server_not_reading_at_the_read_timeout() {
-    let (listener, url) = listen();
-
-    thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_secs(30));
-        drop(stream);
-    });
-
-    let (done, wait) = mpsc::channel();
-
-    thread::spawn(move || {
-        let mut client = client();
-        client.read_timeout = Some(Duration::from_millis(100));
-        let request = HttpRequest::get(url).body(vec![b'x'; 64 << 20]);
-        let _ = done.send(client.send(request));
-    });
-
-    let sent = wait.recv_timeout(Duration::from_secs(2));
-    let sent = sent.expect("send still writing 2 s past a 100 ms read timeout");
-
-    match sent {
-        Err(HttpClientError::Send(HttpSendError::Net(NetError::TimedOut))) => {}
-        other => panic!("expected TimedOut, got {other:?}"),
-    }
-}
-
-#[test]
-fn send_http10_opens_and_closes_its_own_connection() {
-    let (listener, url) = listen();
-
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let request = read_head(&mut stream).unwrap();
-        stream
-            .write_all(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
-            .unwrap();
-        (request, read_head(&mut stream))
-    });
-
-    let params = HttpSendParams::new(HttpRequest::get(url));
-    let response = client().send_http10(params).unwrap();
-    let (request, after) = server.join().unwrap();
+    let mut params = HttpSendParams::new(get("http://example.com/"));
+    params.profile = NetProfile(1);
+    let response = app.http10_send(params).unwrap();
 
     assert_eq!(response.body, b"ok");
-    assert!(request.starts_with(b"GET / HTTP/1.0\r\n"));
-    assert_eq!(after, None, "the connection stayed open");
-}
-
-/// The server closes a kept-alive connection as the next request arrives
-/// (the keep-alive race): the GET goes again on a new connection.
-#[test]
-fn reused_connection_lost_is_retried() {
-    let (listener, url) = listen();
-
-    let server = thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
-        read_head(&mut first).unwrap();
-        first
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
-            .unwrap();
-        read_head(&mut first).unwrap();
-        drop(first);
-
-        listener.set_nonblocking(true).unwrap();
-        thread::sleep(Duration::from_millis(300));
-
-        let (mut second, _) = listener.accept().ok()?;
-        second.set_nonblocking(false).unwrap();
-        read_head(&mut second).unwrap();
-        second
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
-            .unwrap();
-        Some(())
-    });
-
-    let mut client = client();
-    let one = client.send(HttpRequest::get(url.clone())).unwrap();
-    let two = client.send(HttpRequest::get(url));
-    let retried = server.join().unwrap();
-
-    assert_eq!(one.body, b"one");
-    assert!(retried.is_some(), "the GET was not sent again");
-    assert_eq!(two.unwrap().body, b"two");
+    assert_eq!(app.modules.net.connects[1].profile, NetProfile(1));
+    app.modules.net.done();
 }
 
 /// A connection refused fails before any byte of the request went, a
-/// connection lost after the request went fails mid-exchange: the caller
-/// tells them apart.
+/// connection lost after it went fails mid-exchange: the caller tells them
+/// apart.
 #[test]
 fn refused_and_lost_connections_differ() {
-    let (listener, url) = listen();
-    drop(listener);
+    let mut app = blocking::App::new(&());
+    let mut layer = HttpLayer::default();
 
-    let refused = client().send(HttpRequest::get(url));
+    app.modules.net.script([
+        Step::Fail(NetError::Eof),
+        tcp("example.com"),
+        Step::AnyWrite,
+        Step::Fail(NetError::Eof),
+        Step::Close(Handle(0)),
+    ]);
 
-    let (listener, url) = listen();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let mut byte = [0];
-        stream.read_exact(&mut byte).unwrap();
-        drop(stream);
-    });
+    let refused = app.http_send(&mut layer, get("http://example.com/"));
+    let lost = app.http_send(&mut layer, get("http://example.com/"));
 
-    let lost = client().send(HttpRequest::get(url));
-    server.join().unwrap();
-
-    let kind = |sent: &Result<_, HttpClientError>| match sent {
-        Err(HttpClientError::Send(err)) => format!("{:?}", core::mem::discriminant(err)),
-        other => format!("{other:?}"),
-    };
-
-    assert_ne!(kind(&refused), kind(&lost), "{refused:?} and {lost:?}");
     assert!(
-        matches!(
-            refused,
-            Err(HttpClientError::Send(HttpSendError::Connect(_)))
-        ),
+        matches!(refused, Err(HttpSendError::Connect(_))),
         "{refused:?}"
     );
+    assert!(matches!(lost, Err(HttpSendError::Net(_))), "{lost:?}");
+    app.modules.net.done();
 }
 
-/// HTTP/1.0 connects with the profile of its params: one the host does
-/// not hold fails the connect, nothing sent.
+/// Closing the connections makes the next command open a fresh one, the
+/// server keeping the first alive.
 #[test]
-fn send_http10_connects_with_the_profile_of_its_params() {
-    let (listener, url) = listen();
-    drop(listener);
+fn connections_close_opens_a_fresh_connection_next() {
+    let mut app = blocking::App::new(&());
+    let mut layer = HttpLayer::default();
 
-    let mut params = HttpSendParams::new(HttpRequest::get(url));
-    params.profile = NetProfile(1);
+    app.modules.net.script([
+        tcp("example.com"),
+        Step::AnyWrite,
+        Step::Read(OK),
+        Step::Close(Handle(0)),
+        tcp("example.com"),
+        Step::AnyWrite,
+        Step::Read(OK),
+    ]);
 
-    match client().send_http10(params) {
-        Err(HttpClientError::Send(HttpSendError::Connect(NetError::Failed(err)))) => {
-            assert!(err.to_string().contains("profile"), "{err}");
-        }
-        other => panic!("expected the unknown profile to fail, got {other:?}"),
+    app.http_send(&mut layer, get("http://example.com/"))
+        .unwrap();
+    app.http_connections_close(&mut layer).unwrap();
+    app.http_send(&mut layer, get("http://example.com/"))
+        .unwrap();
+
+    assert_eq!(app.modules.net.connects.len(), 2);
+    app.modules.net.done();
+}
+
+/// A run dropped mid-exchange on a second origin leaves the idle
+/// connection of the first out of step: a POST on it, the probe off,
+/// goes on a new connection instead of failing with the refusal, since
+/// nothing of it was written.
+#[test]
+fn idle_connection_a_dropped_run_left_out_of_step_is_reopened() {
+    let mut app = blocking::App::new(&());
+    let mut layer = HttpLayer::default();
+    layer.probe = false;
+
+    app.modules
+        .net
+        .script([tcp("a.example"), Step::AnyWrite, Step::Read(OK)]);
+
+    app.http_send(&mut layer, get("http://a.example/")).unwrap();
+
+    app.modules.net.script([
+        Step::AnyWrite,
+        Step::Read(OK),
+        tcp("b.example"),
+        Step::AnyWrite,
+    ]);
+
+    let dropped = panic::catch_unwind(AssertUnwindSafe(|| {
+        let lent = &mut layer;
+
+        app.run(|io| async move {
+            let a = HttpSendParams::new(get("http://a.example/"));
+            lent.send(io, a).await.unwrap();
+            let b = HttpSendParams::new(get("http://b.example/"));
+            lent.send(io, b).await
+        })
+    }));
+
+    assert!(dropped.is_err(), "the run was not dropped");
+
+    app.modules.net.script([
+        Step::Close(Handle(1)),
+        Step::Close(Handle(0)),
+        tcp("a.example"),
+        Step::AnyWrite,
+        Step::Read(OK),
+    ]);
+
+    let post = HttpRequest {
+        method: "POST".into(),
+        ..get("http://a.example/")
+    };
+
+    let sent = app.http_send(&mut layer, post);
+
+    assert_eq!(sent.unwrap().body, b"ok");
+    app.modules.net.done();
+}
+
+/// A command run as a future is `Send`, so that it moves onto a spawned
+/// task, and gives what the blocking one gives.
+#[test]
+fn send_runs_as_a_send_future() {
+    fn send<T: Send>(future: T) -> T {
+        future
     }
+
+    let mut app = futures::App::new(&());
+    let mut layer = HttpLayer::default();
+
+    app.modules
+        .net
+        .script([tcp("example.com"), Step::AnyWrite, Step::Read(OK)]);
+
+    let future = send(app.http_send(&mut layer, get("http://example.com/")));
+    let response = block_on(future).unwrap();
+
+    assert_eq!(response.body, b"ok");
+    app.modules.net.done();
 }
 
-/// Closing the connections makes the next request open a fresh one, the
-/// server keeping the first alive. Both sides wait 2 s at most, so that a
-/// reused connection fails the test rather than hanging it.
+/// HTTP/1.0 refuses a scheme other than `http` and `https` before any
+/// connection, its exchange error wrapped in the client error.
 #[test]
-fn close_connections_opens_a_fresh_connection_next() {
-    let (listener, url) = listen();
+fn http10_send_refuses_another_scheme_before_connecting() {
+    let mut app = blocking::App::new(&());
+    let params = HttpSendParams::new(get("ftp://example.com/"));
 
-    let server = thread::spawn(move || {
-        let mut heads = Vec::new();
-
-        for body in ["one", "two"] {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            read_head(&mut stream).unwrap();
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{body}");
-            stream.write_all(response.as_bytes()).unwrap();
-            heads.push(read_head(&mut stream));
+    match app.http10_send(params) {
+        Err(HttpClientError::Send(HttpSendError::UrlUnsupportedScheme(scheme))) => {
+            assert_eq!(scheme, "ftp")
         }
+        other => panic!("expected UrlUnsupportedScheme, got {other:?}"),
+    }
 
-        heads
-    });
-
-    let mut client = client();
-    client.read_timeout = Some(Duration::from_secs(2));
-    let one = client.send(HttpRequest::get(url.clone())).unwrap();
-    client.close_connections();
-    let two = client.send(HttpRequest::get(url)).unwrap();
-    client.close_connections();
-
-    assert_eq!(one.body, b"one");
-    assert_eq!(two.body, b"two");
-    assert_eq!(
-        server.join().unwrap(),
-        [None, None],
-        "a connection stayed open"
-    );
-}
-
-/// The client offers `http/1.1` through ALPN as the layer does, and its
-/// `Debug` shows neither its host's proxy nor its credentials.
-#[test]
-fn std_client_offers_http11_and_debug_hides_its_host() {
-    let auth = ProxyAuth {
-        user: "alice".into(),
-        pass: "hunter2".to_string().into(),
-    };
-
-    let proxy = Proxy::Socks5 {
-        host: "proxy.example".into(),
-        port: 1080,
-        auth: Some(auth),
-    };
-
-    let mut client = HttpClientStd::new(NetHost::new(Tls::default(), proxy));
-    assert_eq!(client.layer().alpn, ["http/1.1"]);
-    assert_eq!(HttpClientStd::default_alpn(), ["http/1.1"]);
-
-    let debug = format!("{client:?}");
-    assert!(!debug.contains("alice"), "{debug}");
-    assert!(!debug.contains("proxy.example"), "{debug}");
-    assert!(debug.contains("read_timeout"), "{debug}");
+    assert!(app.modules.net.connects.is_empty());
 }

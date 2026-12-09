@@ -13,17 +13,17 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-io-http follows the standard three-layer split. It picks no TLS provider: an application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and the dev-dependencies enable `rustls-ring` for the tests and examples.
+io-http builds no host and has no `std` feature: the commands run on the application's catalogue, whose net module picks the TLS provider. Below `client`, `connect` and `url` build alone; the tests run the commands on a test catalogue over a scripted net module (tests/scripted/net.rs), never on io-free-hosts, which depends on io-http.
 
 ```sh
-cargo build --no-default-features                    # vocabulary only, no std leak
-cargo build --no-default-features --features client  # coroutines and the layer, no_std
-cargo build                                          # std client on pimalaya-stream
+cargo build --no-default-features                    # vocabulary only
+cargo build --no-default-features --features connect # head reader and CONNECT, no URL parser
+cargo build                                          # coroutines, layer and commands
 ```
 
 ## Examples
 
-Three examples pump the coroutines themselves, the last one answering the layer with tokio sockets; `std_http11` uses the std client:
+Two examples pump the coroutines themselves (`std_http10`, `tokio_http11`); `std_http11` and `tokio_client` run the commands on a catalogue whose net module they write, blocking with rustls and on tokio with tokio-rustls:
 
 ```sh
 URL=http://example.com/ cargo run --example std_http10

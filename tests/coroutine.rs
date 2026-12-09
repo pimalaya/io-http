@@ -542,17 +542,12 @@ fn set_profile_stamps_the_exchanges_only() {
 /// or a chain without an exchange.
 #[test]
 fn http_send_error_finds_a_failure_never_a_refusal() {
-    use alloc::boxed::Box;
-
     let lost = || HttpSendError::Net(NetError::Eof);
     let refused = || HttpSendError::UrlMissingHost;
+    let client = |err| ApiError::Client(HttpClientError::Send(err));
 
-    let transport = |err: HttpSendError| HttpClientError::Transport(Box::new(err));
-    let client = |err| ApiError::Client(transport(err));
-
-    let found: [&(dyn Error + 'static); 4] = [
+    let found: [&(dyn Error + 'static); 3] = [
         &lost(),
-        &ApiError::Client(HttpClientError::Send(lost())),
         &client(lost()),
         &io_http::rfc8615::well_known::HttpWellKnownError::Send(lost()),
     ];
@@ -574,7 +569,6 @@ fn http_send_error_finds_a_failure_never_a_refusal() {
         assert!(http_send_error(err).is_none(), "{err:?}");
     }
 
-    assert!(transport(lost()).http_send_error().is_some());
     assert!(HttpClientError::Send(lost()).http_send_error().is_some());
     assert!(HttpClientError::Send(refused()).http_send_error().is_none());
 }

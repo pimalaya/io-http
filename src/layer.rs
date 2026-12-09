@@ -12,7 +12,9 @@
 //! again once on a new connection; a write lost so, `PUT` and `DELETE`
 //! included, fails with its network error, since its first attempt may
 //! have landed. An exchange dropped mid-way leaves its connection to the
-//! layer, which closes it at the next call. The endpoint comes from the
+//! layer, which closes it at the next call, and an idle connection the
+//! dropped run touched, refused out of step, is reopened whatever the
+//! method, since nothing of the request went. The endpoint comes from the
 //! request URL: TCP for `http`, TLS offering [`HttpLayer::alpn`] for
 //! `https`. Each exchange speaks HTTP/1.1 ([`http11_send`]), its body
 //! moved out of the host's read buffer as it is read. A redirect comes
@@ -29,31 +31,24 @@
 //! connections outlive one run.
 //!
 //! ```rust,ignore
-//! vocab! {
-//!     App, AppYield, AppOutput {
-//!         Net(group io_free::net_group),
-//!     }
+//! io_free::app! {
+//!     net: io_free_hosts::net::std;
 //! }
 //!
+//! let mut app = App::new(&config);
 //! let mut layer = HttpLayer::default();
-//! let inner = pin!(some_api_coroutine(Io::<Http>::new(), ...));
-//! let coroutine = pin!(http_layer(Io::<App>::new(), inner, &mut layer));
-//! let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffers);
+//! let lent = &mut layer;
 //!
-//! let output = loop {
-//!     match pump.resume() {
-//!         PumpState::Yielded { request: AppYield::Net(ask), answer } => {
-//!             host.answer(ask, answer)
-//!         }
-//!         PumpState::Complete(output) => break output,
-//!     }
-//! };
+//! let output = app.run(|io| async move {
+//!     let inner = pin!(some_api_coroutine(Io::<Http>::new(), ...));
+//!     http_layer(io, inner, lent).await
+//! });
 //! ```
 //!
-//! tests/layer.rs runs this shape against a loopback server. An
-//! application holding requests of its own beside the HTTP ones writes
-//! the loop itself, answering each HTTP request with
-//! [`HttpLayer::answer`] and passing the others down.
+//! tests/client.rs runs this shape on a scripted catalogue. A host
+//! holding requests of its own beside the HTTP ones writes the loop
+//! itself, answering each HTTP request with [`HttpLayer::answer`] and
+//! passing the others down.
 
 use core::{future::Future, pin::Pin, time::Duration};
 
@@ -68,7 +63,7 @@ use io_free::{
     buffer::ReadBufferNone,
     io::Io,
     net::{
-        Handle, NetError, NetIo,
+        Handle, NetError, NetIo, NetOutOfStep,
         connect::{NetEndpoint, NetProfile},
     },
     pump::{Pump, PumpState},
@@ -268,6 +263,9 @@ impl HttpLayer {
     /// connection as the request went, it most likely never saw it, and a
     /// safe request seen twice changes nothing. Any other request fails
     /// with the error that lost it.
+    ///
+    /// A reused connection a dropped run left out of step is reopened for
+    /// any method: io-free refused the request before any byte of it went.
     async fn exchange<V: NetIo>(
         &mut self,
         io: Io<V>,
@@ -291,6 +289,18 @@ impl HttpLayer {
                     };
 
                     return Ok((response, open));
+                }
+                Err(err) if reused && is_out_of_step(&err) => {
+                    debug!(
+                        "connection to {} out of step, reopen",
+                        connection.origin.host
+                    );
+
+                    self.close_lent(io, handle)
+                        .await
+                        .map_err(HttpSendError::Net)?;
+                    connection = self.connect(io, connection.origin).await?;
+                    reused = false;
                 }
                 Err(err) if reused && !seen && is_lost(&err) && is_safe(&request) => {
                     debug!("connection to {} lost, send again", connection.origin.host);
@@ -581,7 +591,6 @@ where
 
 /// Where a connection for `url` goes: TCP for `http`, TLS offering `alpn`
 /// for `https`.
-#[cfg(feature = "std")]
 pub(crate) fn http_endpoint(url: &Url, alpn: Vec<String>) -> Result<NetEndpoint, HttpSendError> {
     let origin = HttpOrigin::new(url, NetProfile::default())?;
     Ok(origin.endpoint(alpn))
@@ -623,6 +632,16 @@ fn is_lost(err: &Http11SendError) -> bool {
         err,
         Http11SendError::Eof | Http11SendError::Net(NetError::Eof | NetError::Failed(_))
     )
+}
+
+/// Whether `err` is io-free's refusal of a stream a dropped run left out of
+/// step ([`NetOutOfStep`]): refused unseen by the host, before any byte of
+/// the request went, so that any method goes again on a new connection.
+fn is_out_of_step(err: &Http11SendError) -> bool {
+    match err {
+        Http11SendError::Net(NetError::Failed(err)) => err.is::<NetOutOfStep>(),
+        _ => false,
+    }
 }
 
 /// Whether `request` may be sent twice: its method is safe

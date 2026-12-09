@@ -2,7 +2,9 @@
 //!
 //! Hosts running coroutines over io-free's network vocabulary with no
 //! socket: [`script`] checks each request against the next step,
-//! [`exchange`] takes every write and hands canned reads in order.
+//! [`exchange`] takes every write and hands canned reads in order, and
+//! [`net`] is a net module checking steps the same way for test
+//! catalogues.
 //!
 //! Reads are copied from their source as they are, so that the host
 //! allocates nothing per read past its buffer's growth. By default the
@@ -10,6 +12,8 @@
 //! runs over one that never grows, as a real host's.
 
 #![allow(dead_code)]
+
+pub mod net;
 
 use core::{future::Future, pin::pin, time::Duration};
 
@@ -388,6 +392,7 @@ fn describe(ask: &NetYield) -> String {
         NetYield::Write(params) => format!("Write({})", show(&params.bytes)),
         NetYield::Read(_) => String::from("Read"),
         NetYield::Connect(connect) => format!("Connect({connect:?})"),
+        NetYield::Open(open) => format!("Open({open:?})"),
         NetYield::TlsUpgrade(_) => String::from("TlsUpgrade"),
         NetYield::Close(handle) => format!("Close({handle:?})"),
     }
