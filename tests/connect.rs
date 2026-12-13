@@ -15,14 +15,12 @@ use core::{error::Error, iter};
 
 use alloc::string::{String, ToString};
 
-use io_free::{
-    io::Io,
-    net::{Net, NetError},
-};
+use io_free::io::Io;
 use io_http::{
     rfc7617::basic::HttpAuthBasic,
     rfc9112::{connect::*, read_headers::Http11HeadersReadError},
 };
+use io_net::{Net, NetError};
 use secrecy::SecretString;
 
 use crate::scripted::{HANDLE, Step::*, run, script};

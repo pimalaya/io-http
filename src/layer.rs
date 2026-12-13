@@ -1,6 +1,6 @@
 //! # The HTTP layer
 //!
-//! Answers the requests of the [`Http`] vocabulary over io-free's network
+//! Answers the requests of the [`Http`] vocabulary over io-net's network
 //! requests, so that an application whose host answers only bytes runs
 //! the coroutines of the API crates.
 //!
@@ -32,7 +32,7 @@
 //!
 //! ```rust,ignore
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
+//!     net: io_net_std;
 //! }
 //!
 //! let mut app = App::new(&config);
@@ -60,13 +60,13 @@ use alloc::{
 };
 
 use io_free::{
-    buffer::ReadBufferNone,
+    buffer::{Handle, ReadBufferNone},
     io::Io,
-    net::{
-        Handle, NetError, NetIo, NetOutOfStep,
-        connect::{NetEndpoint, NetProfile},
-    },
     pump::{Pump, PumpState},
+};
+use io_net::{
+    NetAsk, NetError, NetIo, NetOutOfStep,
+    connect::{NetEndpoint, NetProfile},
 };
 use log::{debug, trace};
 use url::{Host, Url};
@@ -86,7 +86,7 @@ use crate::{
 
 /// The timeout of the read checking an idle connection before its reuse:
 /// none, so that the read takes only the bytes already there and costs no
-/// timer tick (io-free's contract for a zero timeout on a network read).
+/// timer tick (io-net's contract for a zero timeout on a network read).
 ///
 /// A read finding nothing finds the connection alive; the end of the
 /// stream or a byte finds it closed or broken, to be reopened.
@@ -634,7 +634,7 @@ fn is_lost(err: &Http11SendError) -> bool {
     )
 }
 
-/// Whether `err` is io-free's refusal of a stream a dropped run left out of
+/// Whether `err` is the pump's refusal of a stream a dropped run left out of
 /// step ([`NetOutOfStep`]): refused unseen by the host, before any byte of
 /// the request went, so that any method goes again on a new connection.
 fn is_out_of_step(err: &Http11SendError) -> bool {

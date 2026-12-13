@@ -13,7 +13,7 @@ Everything below documents only what differs from the Pimalaya standards.
 
 ## Feature matrix
 
-io-http builds no host and has no `std` feature: the commands run on the application's catalogue, whose net module picks the TLS provider. Below `client`, `connect` and `url` build alone; the tests run the commands on a test catalogue over a scripted net module (tests/scripted/net.rs), never on io-free-hosts, which depends on io-http.
+io-http builds no host and has no `std` feature: the commands run on the application's catalogue, whose net module picks the TLS provider. Below `client`, `connect` and `url` build alone; the tests run the commands on a test catalogue over a scripted net module (tests/scripted/net.rs), never on io-net-std, which depends on io-http.
 
 ```sh
 cargo build --no-default-features                    # vocabulary only

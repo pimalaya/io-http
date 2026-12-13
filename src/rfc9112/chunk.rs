@@ -18,10 +18,11 @@ use alloc::{
 };
 
 use io_free::{
+    buffer::{Handle, ReadView},
     io::Io,
-    net::{Handle, NetError, NetRead, ReadView},
     vocab::Yields,
 };
+use io_net::{NetAsk, NetError, NetRead};
 use log::{debug, trace};
 use memchr::{memchr, memmem};
 

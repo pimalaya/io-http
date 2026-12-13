@@ -16,18 +16,16 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    net::{
-        Handle, NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
-    run::Run,
-};
+use io_free::{buffer::Handle, run::Run};
 use io_http::{
     client::{HttpRun, HttpRunAsync, error::HttpClientError},
     coroutine::{HttpSendError, HttpSendParams},
     layer::HttpLayer,
     rfc9110::request::HttpRequest,
+};
+use io_net::{
+    NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 use url::Url;
 

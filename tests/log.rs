@@ -8,11 +8,12 @@ mod scripted;
 
 use std::sync::Mutex;
 
-use io_free::{io::Io, net::Net};
+use io_free::io::Io;
 use io_http::{
     rfc9110::{request::HttpRequest, send::HttpSendOptions},
     rfc9112::send::http11_send,
 };
+use io_net::Net;
 use log::{LevelFilter, Log, Metadata, Record};
 use url::Url;
 

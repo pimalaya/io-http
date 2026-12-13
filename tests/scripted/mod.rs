@@ -1,6 +1,6 @@
 //! # Scripted hosts
 //!
-//! Hosts running coroutines over io-free's network vocabulary with no
+//! Hosts running coroutines over io-net's network vocabulary with no
 //! socket: [`script`] checks each request against the next step,
 //! [`exchange`] takes every write and hands canned reads in order, and
 //! [`net`] is a net module checking steps the same way for test
@@ -18,14 +18,14 @@ pub mod net;
 use core::{future::Future, pin::pin, time::Duration};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffers},
-    net::{
-        Handle, Net, NetClose, NetError, NetOutput, NetRead, NetReadParams, NetWrite,
-        NetWriteParams, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers, ReadBuffers},
     pump::{Pump, PumpState},
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetOutput, NetRead, NetReadParams, NetWrite,
+    NetWriteParams, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint},
+    tls::NetTlsUpgrade,
 };
 
 /// The handle of the first connection, the one the exchanges run on.
@@ -286,10 +286,9 @@ pub fn run_with<'r, F: Future>(
                 answer.reply(NetOutput::Connect(Ok(HANDLE)));
             }
             PumpState::Yielded {
-                request: NetYield::Close(handle),
-                mut answer,
+                request: NetYield::Close(_),
+                answer,
             } => {
-                answer.buffers().remove(handle);
                 answer.reply(NetOutput::Close(Ok(())));
             }
             PumpState::Yielded { .. } => panic!("unexpected request"),
@@ -357,8 +356,7 @@ fn host<F: Future>(
                     reply.buffers().filled(handle, n);
                 }
             }
-            (Answer::Close(closed), Some(handle)) => {
-                reply.buffers().remove(handle);
+            (Answer::Close(closed), Some(_)) => {
                 reply.reply(NetOutput::Close(closed));
             }
             (Answer::Write(written), _) => reply.reply(NetOutput::Write(written)),

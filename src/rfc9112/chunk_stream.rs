@@ -15,11 +15,8 @@ use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::{
-    io::Io,
-    net::{Handle, NetError, NetRead},
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError, NetRead};
 
 use crate::{
     rfc9110::send::HTTP_DEFAULT_MAX_BODY_LEN,

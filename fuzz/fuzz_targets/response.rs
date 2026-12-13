@@ -14,9 +14,8 @@ use std::{fmt::Display, future::Future, pin::pin};
 
 use arbitrary::Arbitrary;
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     io::Io,
-    net::{Handle, Net, NetOutput, NetReadParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -25,6 +24,7 @@ use io_http::{
     rfc9112::{chunk_stream::Http11ChunksReadStream, send::http11_send},
     sse::frame::*,
 };
+use io_net::{Net, NetAnswer, NetOutput, NetReadParams, NetYield};
 use libfuzzer_sys::fuzz_target;
 use url::Url;
 

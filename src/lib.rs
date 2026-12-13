@@ -4,13 +4,14 @@
 
 //! # io-http
 //!
-//! I/O-free HTTP client coroutines, on [io-free](io_free). Every
-//! exchange is a plain `async fn` asking requests of its host (connect,
-//! read, write, close) instead of performing I/O itself: the host owns
-//! the sockets and answers the requests, whatever the runtime (blocking,
-//! async, in-memory tests). The `client` feature gates the coroutines,
-//! the layer and the commands an application runs on its io-free
-//! catalogue; the crate builds no host of its own.
+//! I/O-free HTTP client coroutines, on [io-free](io_free) and the
+//! network requests of [io-net](io_net). Every exchange is a plain
+//! `async fn` asking requests of its host (connect, read, write, close)
+//! instead of performing I/O itself: the host owns the sockets and
+//! answers the requests, whatever the runtime (blocking, async, in-memory
+//! tests). The `client` feature gates the coroutines, the layer and the
+//! commands an application runs on its io-free catalogue; the crate
+//! builds no host of its own.
 //!
 //! Below `client`, two features stand alone: `url` gates what holds a
 //! parsed URL (requests, their serialisers, URL building), and `connect`
@@ -44,7 +45,7 @@
 //!
 //! ## Two levels of requests
 //!
-//! The exchanges of [`rfc1945`] and [`rfc9112`] ask io-free's network
+//! The exchanges of [`rfc1945`] and [`rfc9112`] ask io-net's network
 //! requests on a stream the caller opened, and frame the response in the
 //! host's read buffer: the body moves out as it is read, and the bytes
 //! past the response stay there.

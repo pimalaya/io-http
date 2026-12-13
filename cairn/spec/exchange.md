@@ -6,7 +6,7 @@ status: current
 
 # Exchange
 
-How one HTTP/1.0 or HTTP/1.1 request is sent and its response received on a stream the caller opened: `http10_send` and `http11_send`, `async fn`s asking io-free's network reads and writes, the response framed in the host's read buffer.
+How one HTTP/1.0 or HTTP/1.1 request is sent and its response received on a stream the caller opened: `http10_send` and `http11_send`, `async fn`s asking io-net's network reads and writes, the response framed in the host's read buffer.
 
 ### Requirement: Nothing is written for a request that cannot be serialised
 
@@ -51,7 +51,7 @@ The head SHALL be bounded by `HttpSendOptions::max_headers_len` (64 KiB by defau
 
 ### Requirement: The response is framed in the host's read buffer
 
-The head and the body SHALL be consumed from the host's read buffer as they are read: the body SHALL be copied once, out of the buffer, into the response, reserving an announced length or chunk size first, and the bytes past the response SHALL stay in the buffer. A request SHALL be written in chunks of at most io-free's `WRITE_CHUNK`, its body never copied whole beside the request.
+The head and the body SHALL be consumed from the host's read buffer as they are read: the body SHALL be copied once, out of the buffer, into the response, reserving an announced length or chunk size first, and the bytes past the response SHALL stay in the buffer. A request SHALL be written in chunks of at most io-net's `NET_WRITE_CHUNK`, its body never copied whole beside the request.
 
 #### Scenario: A body of 4 MiB
 - GIVEN a response of 4 MiB with its length, or in one chunk, read 16 KiB at a time
@@ -61,7 +61,7 @@ The head and the body SHALL be consumed from the host's read buffer as they are 
 #### Scenario: A request body of 4 MiB
 - GIVEN a PUT whose body is 4 MiB, the host dropping each write once taken
 - WHEN the exchange completes
-- THEN no write is larger than `WRITE_CHUNK` and the peak of live memory stays under 256 KiB
+- THEN no write is larger than `NET_WRITE_CHUNK` and the peak of live memory stays under 256 KiB
 
 #### Scenario: A second response in the same read
 - GIVEN a read bringing a whole response and the start of another

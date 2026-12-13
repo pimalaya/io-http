@@ -18,15 +18,15 @@ use std::{
 };
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffers},
+    buffer::{Handle, HostBuffers, ReadBuffers},
     io::Io,
-    net::{Handle, Net, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
     rfc7617::basic::HttpAuthBasic,
     rfc9112::connect::{Http11ConnectError, http11_connect},
 };
+use io_net::{Net, NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 use secrecy::SecretString;
 
 const HANDLE: Handle = Handle(0);

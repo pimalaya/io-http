@@ -9,11 +9,12 @@
 
 mod scripted;
 
-use io_free::{io::Io, net::Net};
+use io_free::io::Io;
 use io_http::{
     rfc1945::send::{Http10SendError, http10_send},
     rfc9110::{request::HttpRequest, send::*},
 };
+use io_net::Net;
 use url::Url;
 
 use crate::scripted::{HANDLE, exchange};
@@ -349,7 +350,7 @@ fn transfer_encoding_never_reusable() {
 }
 
 mod send {
-    use io_free::{io::Io, net::Net};
+    use io_free::io::Io;
     use io_http::{
         rfc1945::send::*,
         rfc9110::{
@@ -357,6 +358,7 @@ mod send {
             send::{HttpSendOptions, HttpSendOutput},
         },
     };
+    use io_net::Net;
 
     use crate::scripted::{HANDLE, Run, exchange};
 

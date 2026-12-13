@@ -35,14 +35,16 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, Net, NetOutput, NetReadParams, NetWriteParams, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_http::{
 //!     rfc9110::{request::HttpRequest, send::HttpSendOptions},
 //!     rfc9112::send::http11_send,
+//! };
+//! use io_net::{
+//!     Net, NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield,
 //! };
 //! use url::Url;
 //!
@@ -85,11 +87,8 @@ use core::{error::Error, fmt};
 use alloc::{borrow::ToOwned, string::String};
 
 use httparse::Error as HttparseError;
-use io_free::{
-    io::Io,
-    net::{Handle, NetError, NetRead, NetWrite},
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError, NetRead, NetWrite};
 use log::{debug, trace};
 
 use crate::{

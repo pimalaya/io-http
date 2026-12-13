@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["client"]
 client = ["connect", "dep:memchr", "url"]
-connect = ["dep:io-free"]
+connect = ["dep:io-free", "dep:io-net"]
 serde = ["dep:serde", "url"]
 url = ["dep:url"]
 
@@ -56,6 +56,7 @@ url = { version = "2.5", default-features = false }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
 httparse = { version = "1.10", default-features = false }
 io-free = { version = "0.1", default-features = false, optional = true }
+io-net = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false }
 memchr = { version = "2", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
@@ -64,3 +65,4 @@ url = { version = "2.5", default-features = false, optional = true }
 
 [patch.crates-io]
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }

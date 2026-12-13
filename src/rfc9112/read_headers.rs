@@ -15,10 +15,11 @@ use alloc::{vec, vec::Vec};
 
 use httparse::{EMPTY_HEADER, Error as HttparseError, Response, Status};
 use io_free::{
+    buffer::{Handle, ReadView},
     io::Io,
-    net::{Handle, NetError, NetRead, ReadView},
     vocab::Yields,
 };
+use io_net::{NetAsk, NetError, NetRead};
 use log::{debug, trace};
 
 use crate::{

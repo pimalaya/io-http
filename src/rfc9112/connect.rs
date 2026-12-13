@@ -14,11 +14,8 @@ use core::{error::Error, fmt, net::Ipv6Addr};
 
 use alloc::{format, string::String, vec::Vec};
 
-use io_free::{
-    io::Io,
-    net::{Handle, NetError, NetRead, NetWrite},
-    vocab::Yields,
-};
+use io_free::{buffer::Handle, io::Io, vocab::Yields};
+use io_net::{NetAsk, NetError, NetRead, NetWrite};
 use log::{debug, trace};
 
 use crate::{

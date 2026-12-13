@@ -3,14 +3,14 @@
 //! The HTTP side of the coroutine core: the exchange request API crates
 //! bind, the streaming requests, and the vocabulary holding them.
 //!
-//! The core itself (requests, vocabularies, driver, pump, buffers,
-//! layers) lives in [io-free](io_free). A coroutine of an API crate (JMAP,
-//! WebDAV, Graph and the others) asks [`HttpSend`], and
-//! [`HttpRedirectDecide`] where a redirect belongs to its protocol: the
-//! request and the [`NetProfile`] it connects with go up, an owned
-//! response comes back. Who answers it is the application's choice:
+//! The core itself (vocabularies, driver, pump, buffers, layers) lives in
+//! [io-free](io_free), the network requests in [io-net](io_net). A
+//! coroutine of an API crate (JMAP, WebDAV, Graph and the others) asks
+//! [`HttpSend`], and [`HttpRedirectDecide`] where a redirect belongs to its
+//! protocol: the request and the [`NetProfile`] it connects with go up, an
+//! owned response comes back. Who answers it is the application's choice:
 //!
-//! - an application whose vocabulary holds only io-free's network group
+//! - an application whose vocabulary holds only io-net's network group
 //!   runs the API coroutine over [`Http`] inside
 //!   [`http_layer`](crate::layer::http_layer), which answers each
 //!   [`HttpSend`] over the network requests, one connection per origin;
@@ -39,8 +39,8 @@
 //! Every request here replies an owned value, so a layer passes it one
 //! level down as it is ([`Forward`], through [`forward::owned`]), and a
 //! host fails an exchange or a stream request with a network error
-//! ([`NetFallible`]). A redirect to decide cannot fail: the host answers
-//! it with a decision.
+//! ([`Fallible`], its error a [`NetError`]). A redirect to decide cannot
+//! fail: the host answers it with a decision.
 //!
 //! A host answering [`HttpSend`] itself matches it in its own loop:
 //!
@@ -105,11 +105,11 @@ use io_free::{
     driver::Yielding,
     forward::{self, Forward},
     io::{AsIs, Io},
-    net::{NetError, NetFallible, connect::NetProfile},
     pump::Answer,
     vocab,
-    vocab::{Request, Yields},
+    vocab::{Fallible, Request, Yields},
 };
+use io_net::{NetError, connect::NetProfile};
 use log::{debug, trace};
 use url::Url;
 
@@ -315,7 +315,7 @@ impl HttpSendParams {
 ///     }
 /// }
 ///
-/// let lost = HttpSendError::Net(io_free::net::NetError::Eof);
+/// let lost = HttpSendError::Net(io_net::NetError::Eof);
 /// let err = ApiError::Transport(Box::new(lost));
 /// assert!(err.http_send_error().is_some());
 /// assert!(ApiError::Status(500).http_send_error().is_none());
@@ -491,7 +491,9 @@ macro_rules! http_request_owned {
                 }
             }
 
-            impl NetFallible for $q {
+            impl Fallible for $q {
+                type Error = NetError;
+
                 fn fail<'a>(err: NetError) -> Self::Output<'a> {
                     Err(HttpSendError::Net(err))
                 }

@@ -12,11 +12,8 @@ mod scripted;
 use core::{pin::pin, time::Duration};
 
 use io_free::{
+    buffer::Handle,
     io::Io,
-    net::{
-        Handle, Net, NetError, NetOutput, NetYield,
-        connect::{NetEndpoint, NetProfile},
-    },
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -28,6 +25,10 @@ use io_http::{
     layer::*,
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
     rfc9112::send::Http11SendError,
+};
+use io_net::{
+    Net, NetError, NetOutput, NetYield,
+    connect::{NetEndpoint, NetProfile},
 };
 use url::Url;
 

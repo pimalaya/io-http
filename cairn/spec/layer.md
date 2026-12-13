@@ -6,11 +6,11 @@ status: current
 
 # Exchange requests and the layer
 
-How the API crates ask HTTP of their host: the requests of the `Http` vocabulary (`HttpSend`, the streaming requests and `HttpRedirectDecide`), and `HttpLayer`, which answers them over io-free's network requests with one connection per origin.
+How the API crates ask HTTP of their host: the requests of the `Http` vocabulary (`HttpSend`, the streaming requests and `HttpRedirectDecide`), and `HttpLayer`, which answers them over io-net's network requests with one connection per origin.
 
 ### Requirement: An exchange is one request
 
-`HttpSend` SHALL ask a request, the `NetProfile` its connection opens with and the bound of the response body (`HttpSendParams`), and its reply SHALL be an owned `Result<HttpResponse, HttpSendError>`. A coroutine needing HTTP SHALL bound its vocabulary by `Yields<HttpSend>`, plus `Yields<HttpRedirectDecide>` when a redirect belongs to its protocol, so that a host answers it with the layer or with an HTTP stack of its own. A host SHALL be able to fail it with a network error (`NetFallible`), its own error kept as the source; a layer SHALL pass it down as it is (`Forward`).
+`HttpSend` SHALL ask a request, the `NetProfile` its connection opens with and the bound of the response body (`HttpSendParams`), and its reply SHALL be an owned `Result<HttpResponse, HttpSendError>`. A coroutine needing HTTP SHALL bound its vocabulary by `Yields<HttpSend>`, plus `Yields<HttpRedirectDecide>` when a redirect belongs to its protocol, so that a host answers it with the layer or with an HTTP stack of its own. A host SHALL be able to fail it with a network error (`Fallible`, its error a `NetError`), its own error kept as the source; a layer SHALL pass it down as it is (`Forward`).
 
 #### Scenario: A platform HTTP stack
 - GIVEN a host answering `HttpSend` with its own stack
@@ -33,7 +33,7 @@ The layer SHALL answer a 3xx response as any other, opening no connection for it
 
 ### Requirement: One connection per origin, reused while alive
 
-The layer SHALL keep at most one idle connection per origin (scheme, host, port, profile), and SHALL send a request on its origin's idle connection when one is alive. Before reusing one, it SHALL check it: a connection holding unread bytes, at the end of its stream, or, when `HttpLayer::probe` is on (the default), bringing a byte or the end of the stream to a read asking `HTTP_LAYER_PROBE_TIMEOUT` SHALL be closed and a new one opened, so that no byte left past a response answers the next exchange; that read timing out SHALL find it alive. The timeout SHALL be zero, io-free's read of only what is already there, so that a reuse costs no timer tick. A host whose reads cannot time out SHALL be able to turn the read off, relying on the retry below. A response refusing reuse (`Connection: close`, HTTP/1.0 without keep-alive, a read-to-close body) SHALL close its connection.
+The layer SHALL keep at most one idle connection per origin (scheme, host, port, profile), and SHALL send a request on its origin's idle connection when one is alive. Before reusing one, it SHALL check it: a connection holding unread bytes, at the end of its stream, or, when `HttpLayer::probe` is on (the default), bringing a byte or the end of the stream to a read asking `HTTP_LAYER_PROBE_TIMEOUT` SHALL be closed and a new one opened, so that no byte left past a response answers the next exchange; that read timing out SHALL find it alive. The timeout SHALL be zero, io-net's read of only what is already there, so that a reuse costs no timer tick. A host whose reads cannot time out SHALL be able to turn the read off, relying on the retry below. A response refusing reuse (`Connection: close`, HTTP/1.0 without keep-alive, a read-to-close body) SHALL close its connection.
 
 #### Scenario: Two requests to one origin
 - GIVEN a server keeping its connection alive
@@ -135,7 +135,7 @@ An exchange failing on its connection SHALL close it. When the host interrupted 
 
 ### Requirement: An application holding only the network group
 
-`http_layer` SHALL run a coroutine over `Http`, pinned by its caller, inside a coroutine over any vocabulary holding io-free's network requests, an `app!` catalogue's included, its reads going to the host's own buffers, and `HttpLayer` SHALL outlive it so that its connections serve the next run. `HttpLayer::answer` SHALL answer one request of `Http`, for a host writing its own loop.
+`http_layer` SHALL run a coroutine over `Http`, pinned by its caller, inside a coroutine over any vocabulary holding io-net's network requests, an `app!` catalogue's included, its reads going to the host's own buffers, and `HttpLayer` SHALL outlive it so that its connections serve the next run. `HttpLayer::answer` SHALL answer one request of `Http`, for a host writing its own loop.
 
 #### Scenario: Two runs on a catalogue
 - GIVEN an `app!` catalogue whose net module keeps its connection alive
@@ -196,7 +196,7 @@ A coroutine of the API crates SHALL ask its exchanges with the default `NetProfi
 
 ### Requirement: A connection left out of step is reopened
 
-A reused connection on which io-free refused the request, a dropped run having left it out of step (`NetError::Failed` holding `NetOutOfStep`, refused unseen by the host before any byte went), SHALL be closed and the request sent on a new connection whatever its method. The refusal of the probe's read SHALL find the connection closed alike, so that a marked connection is never handed to an exchange.
+A reused connection on which the pump refused the request, a dropped run having left it out of step (`NetError::Failed` holding `NetOutOfStep`, refused unseen by the host before any byte went), SHALL be closed and the request sent on a new connection whatever its method. The refusal of the probe's read SHALL find the connection closed alike, so that a marked connection is never handed to an exchange.
 
 #### Scenario: A POST after a dropped run
 - GIVEN the probe off, and a run dropped mid-exchange on a second origin after it reused the idle connection of the first

@@ -21,7 +21,6 @@ use alloc::sync::Arc;
 use io_free::{
     buffer::ReadBufferNone,
     io::Io,
-    net::{NetError, connect::NetProfile},
     pump::{Pump, PumpState},
     vocab,
 };
@@ -31,6 +30,7 @@ use io_http::{
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
     rfc9112::send::Http11SendError,
 };
+use io_net::{NetError, connect::NetProfile};
 use url::Url;
 
 #[derive(Debug)]
@@ -634,7 +634,6 @@ mod well_known {
     use io_free::{
         buffer::ReadBufferNone,
         io::Io,
-        net::{Net, connect::NetEndpoint},
         pump::{Pump, PumpState},
     };
     use io_http::{
@@ -646,6 +645,7 @@ mod well_known {
         rfc8615::well_known::*,
         rfc9112::send::Http11SendError,
     };
+    use io_net::{Net, connect::NetEndpoint};
 
     use crate::scripted::{HANDLE, Step, script};
 

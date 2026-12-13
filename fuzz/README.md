@@ -2,7 +2,7 @@
 
 Coverage-guided fuzzing of the response parsers with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer).
 
-The `response` target feeds arbitrary bytes, split into arbitrary reads and followed by EOF, to `http11_send`, `http10_send` and `Http11ChunksReadStream`, each run by a pump over io-free's network vocabulary, with fuzzed head and body limits. Its oracle is that whatever a server sends, the coroutines answer or fail, never panic, never keep asking for reads after EOF, and never return a body (or a chunk piece) larger than their limit.
+The `response` target feeds arbitrary bytes, split into arbitrary reads and followed by EOF, to `http11_send`, `http10_send` and `Http11ChunksReadStream`, each run by a pump over io-net's network vocabulary, with fuzzed head and body limits. Its oracle is that whatever a server sends, the coroutines answer or fail, never panic, never keep asking for reads after EOF, and never return a body (or a chunk piece) larger than their limit.
 
 The same reads are fed to `SseFrameParser`, the two limits serving as its line and event limits, and no event may exceed a limit.
 

@@ -4,9 +4,9 @@ HTTP client library for Rust
 
 This library is composed of 3 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free) and [io-net](https://github.com/pimalaya/io-net): `async fn`s containing the whole HTTP logic, asking their host to read and write, usable anywhere
 - Mid-level **HTTP layer**: the `HttpSend` exchange request the API crates ask, answered over the network requests with one connection per origin, or by a host with an HTTP stack of its own
-- High-level **commands**: `HttpRun` and `HttpRunAsync`, io-free's runners extended with the HTTP commands, called on the application's `app!` catalogue; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- High-level **commands**: `HttpRun` and `HttpRunAsync`, io-free's runners extended with the HTTP commands, called on the application's `app!` catalogue; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) is one)
 
 ## Table of contents
 
@@ -64,7 +64,7 @@ An application declares its catalogue once with io-free's `app!`, then calls the
 use io_http::{client::HttpRun, layer::HttpLayer, rfc9110::request::HttpRequest};
 
 io_free::app! {
-    net: io_free_hosts::net::std;
+    net: io_net_std;
 }
 
 let mut app = App::new(&config);

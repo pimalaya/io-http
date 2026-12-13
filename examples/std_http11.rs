@@ -2,7 +2,7 @@
 //!
 //! HTTP/1.1 request through [`HttpRun::http_send`] on an `app!` catalogue
 //! whose net module is written here: blocking sockets, TLS through rustls
-//! and the platform verifier. An application names io-free-hosts' net
+//! and the platform verifier. An application names io-net-std as its net
 //! module instead, which also goes through a proxy when configured.
 //!
 //! # Usage
@@ -66,15 +66,14 @@ mod net {
 
     use io_free::{
         app::{self, Serve},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetEndpoint, NetOpen},
-            tls::NetTlsUpgrade,
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint, NetOpen},
+        tls::NetTlsUpgrade,
     };
     use rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName};
     use rustls_platform_verifier::ConfigVerifierExt;
@@ -136,7 +135,6 @@ mod net {
                 }
                 NetYield::Close(handle) => {
                     self.streams.retain(|(h, _)| *h != handle);
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 NetYield::Open(to) => match self.connect(to.endpoint) {
@@ -248,5 +246,5 @@ mod net {
     pub type Module<'a> = NetStd;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }

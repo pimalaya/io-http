@@ -17,10 +17,7 @@ use std::{
     pin::pin,
 };
 
-use io_free::{
-    io::{Io, WRITE_CHUNK},
-    net::Net,
-};
+use io_free::io::Io;
 use io_http::{
     coroutine::{
         Http, HttpSendError, HttpSendParams, http_send, http_stream_open, http_stream_read,
@@ -29,6 +26,7 @@ use io_http::{
     rfc9110::{request::HttpRequest, send::HttpSendOptions},
     rfc9112::send::http11_send,
 };
+use io_net::{NET_WRITE_CHUNK, Net};
 use url::Url;
 
 use crate::scripted::{HANDLE, HostOptions, exchange, exchange_with};
@@ -222,7 +220,7 @@ fn streamed_body_never_held_whole() {
 }
 
 /// A request of [`BODY_LEN`] bytes goes in writes of at most
-/// [`WRITE_CHUNK`], its body never copied whole beside it: the host drops
+/// [`NET_WRITE_CHUNK`], its body never copied whole beside it: the host drops
 /// each write once measured.
 #[test]
 fn request_written_in_chunks_never_copied_whole() {
@@ -250,7 +248,7 @@ fn request_written_in_chunks_never_copied_whole() {
 
     assert_eq!(*run.output.unwrap().response.status, 204);
     assert!(
-        run.largest_write <= WRITE_CHUNK,
+        run.largest_write <= NET_WRITE_CHUNK,
         "write of {}",
         run.largest_write
     );

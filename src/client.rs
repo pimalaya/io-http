@@ -13,7 +13,7 @@
 //! use io_http::{client::HttpRun, layer::HttpLayer};
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
+//!     net: io_net_std;
 //! }
 //!
 //! let mut app = App::new(&config);
@@ -32,7 +32,7 @@ pub mod sse;
 
 use alloc::{string::String, vec};
 
-use io_free::net::NetIo;
+use io_net::{NetAsk, NetIo};
 
 use crate::{
     client::{error::HttpClientError, sse::SseStream},

@@ -38,7 +38,7 @@ Check the structure yourself against the strict rules (CAIRN.md §8): a discover
 
 - Run every cargo command through the nix devshell: `nix develop --command cargo <...>`; the fuzz crate through `nix develop .#fuzz`.
 - Run `cargo fmt` on the crate after finishing code changes.
-- io-http runs on [io-free](https://github.com/pimalaya/io-free): read its cairn/spec before changing a coroutine, and use its glossary (request, vocabulary, host, pump, answer, layer).
+- io-http runs on [io-free](https://github.com/pimalaya/io-free) and the network requests of [io-net](https://github.com/pimalaya/io-net): read their cairn/spec before changing a coroutine, and use its glossary (request, vocabulary, host, pump, answer, layer).
 - The API crates (io-jmap, io-webdav, io-msgraph, io-gmail, io-gcal, io-gpeople, io-gtasks, io-oauth, io-pim-discovery) ask `HttpSend` and the streaming requests: a change to them or to the layer moves every one of those crates, say so in the proposal.
 - Keep reading and memory bounded: tests/alloc.rs holds the allocation guards, the fuzz target the split-or-whole oracle.
 - Never adjust production code to fit a test: adjust the test to match correct behaviour.

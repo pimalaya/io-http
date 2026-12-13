@@ -4,7 +4,8 @@
 //! the application keeps between commands, each read running one coroutine
 //! of the layer that opened it.
 
-use io_free::{io::Io, net::NetIo};
+use io_free::io::Io;
+use io_net::NetIo;
 
 use crate::{
     client::error::HttpClientError,

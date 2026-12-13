@@ -12,7 +12,7 @@ extern crate alloc;
 
 mod scripted;
 
-use io_free::{io::Io, net::Net};
+use io_free::io::Io;
 use io_http::{
     rfc9110::{
         request::{HttpRequest, HttpRequestError},
@@ -25,6 +25,7 @@ use io_http::{
         send::{Http11SendError, http11_send},
     },
 };
+use io_net::Net;
 use url::Url;
 
 use crate::scripted::{HANDLE, exchange, exchange_fixed};
@@ -1093,8 +1094,9 @@ fn streamed_chunk_the_size_of_the_buffer_completes() {
 }
 
 mod chunk {
-    use io_free::{io::Io, net::Net};
+    use io_free::io::Io;
     use io_http::rfc9112::chunk::*;
+    use io_net::Net;
 
     use crate::scripted::{HANDLE, Run, Step, exchange, exchange_fixed, script};
 
@@ -1234,8 +1236,9 @@ mod chunk {
 mod chunk_stream {
     use alloc::vec;
 
-    use io_free::{io::Io, net::Net};
+    use io_free::io::Io;
     use io_http::rfc9112::{chunk::HTTP11_MAX_CHUNK_LINE_LEN, chunk_stream::*};
+    use io_net::Net;
 
     use crate::scripted::{HANDLE, Run, Step, exchange, exchange_fixed, script};
 
@@ -1383,7 +1386,7 @@ mod read_headers {
     );
 
     fn read(reads: &[&[u8]], max_len: usize) -> Read {
-        let io = Io::<io_free::net::Net>::new();
+        let io = Io::<io_net::Net>::new();
         let run = exchange(http11_headers_read(io, HANDLE, max_len), reads);
         (run.output, run.unread)
     }
@@ -1401,7 +1404,7 @@ mod read_headers {
 
     #[test]
     fn incomplete_head_wants_read() {
-        let io = Io::<io_free::net::Net>::new();
+        let io = Io::<io_net::Net>::new();
         let steps = [Step::Read(b"HTTP/1.1 200 OK\r\n"), Step::Read(b"\r\n")];
         let run = script(http11_headers_read(io, HANDLE, 64), &steps);
         assert_eq!(*run.output.unwrap().response.status, 200);
@@ -1455,7 +1458,7 @@ mod read_headers {
 }
 
 mod send {
-    use io_free::{io::Io, net::Net};
+    use io_free::io::Io;
     use io_http::{
         rfc9110::{
             request::HttpRequest,
@@ -1463,6 +1466,7 @@ mod send {
         },
         rfc9112::send::*,
     };
+    use io_net::Net;
 
     use crate::scripted::{HANDLE, Run, exchange};
 

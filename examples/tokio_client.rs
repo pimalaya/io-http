@@ -85,15 +85,14 @@ mod net {
 
     use io_free::{
         app::{self, ServeAsync},
-        buffer::HostBuffers,
-        net::{
-            Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-            connect::{NetConnect, NetEndpoint, NetOpen},
-            tls::NetTlsUpgrade,
-        },
+        buffer::{Handle, HostBuffers},
         pump::Answer,
-        slot,
         vocab::Yields,
+    };
+    use io_net::{
+        Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint, NetOpen},
+        tls::NetTlsUpgrade,
     };
     use rustls::{ClientConfig, pki_types::ServerName};
     use rustls_platform_verifier::ConfigVerifierExt;
@@ -172,7 +171,6 @@ mod net {
                 }
                 NetYield::Close(handle) => {
                     self.streams.retain(|(h, _)| *h != handle);
-                    answer.buffers().remove(handle);
                     answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
                 }
                 NetYield::TlsUpgrade(_) => {
@@ -257,5 +255,5 @@ mod net {
     pub type Module<'a> = NetTokio;
 
     /// Its slot.
-    pub type Slot = slot::Net;
+    pub type Slot = NetSlot;
 }

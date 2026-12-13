@@ -22,9 +22,8 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, Net, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -34,6 +33,7 @@ use io_http::{
         send::{HttpRedirect, HttpSendOptions},
     },
 };
+use io_net::{Net, NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 use log::info;
 use url::Url;
 

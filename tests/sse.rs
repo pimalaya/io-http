@@ -327,7 +327,7 @@ fn event_resets_after_dispatch() {
 mod client {
     use std::str::from_utf8;
 
-    use io_free::net::{Handle, connect::NetEndpoint};
+    use io_free::buffer::Handle;
     use io_http::{
         client::{HttpRun, error::HttpClientError, sse::SseStream},
         coroutine::HttpSendError,
@@ -336,6 +336,7 @@ mod client {
         rfc9112::send::Http11SendError,
         sse::frame::{SSE_DEFAULT_MAX_LINE_LEN, SseFrameParserError},
     };
+    use io_net::connect::NetEndpoint;
     use url::Url;
 
     use crate::scripted::Step;

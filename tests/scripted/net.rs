@@ -9,14 +9,13 @@ use std::collections::VecDeque;
 
 use io_free::{
     app::{self, Serve, ServeAsync},
-    buffer::HostBuffers,
-    net::{
-        Handle, Net, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo},
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
-    slot,
     vocab::Yields,
+};
+use io_net::{
+    Net, NetAnswer, NetClose, NetError, NetIo, NetRead, NetSlot, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo},
 };
 
 use crate::scripted::{Step, describe, show};
@@ -123,7 +122,6 @@ impl<V: NetIo> Serve<Net, V> for NetScripted {
             (NetYield::Connect(_), Step::Fail(err)) => answer.fail::<NetConnect>(err),
             (NetYield::Close(handle), Step::Close(expected)) => {
                 assert_eq!(handle, expected, "unexpected close");
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             (_, step) => panic!("expected {step:?}, got {kind}"),
@@ -141,4 +139,4 @@ impl<V: NetIo> ServeAsync<Net, V> for NetScripted {
 pub type Module<'a> = NetScripted;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

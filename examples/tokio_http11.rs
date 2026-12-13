@@ -16,9 +16,8 @@
 use std::{env, pin::pin, sync::Arc};
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, Net, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_http::{
@@ -28,6 +27,7 @@ use io_http::{
     },
     rfc9112::send::http11_send,
 };
+use io_net::{Net, NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 use log::info;
 use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt;
