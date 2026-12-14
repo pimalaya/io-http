@@ -8,8 +8,8 @@
 //! network requests of [io-net](io_net). Every exchange is a plain
 //! `async fn` asking requests of its host (connect, read, write, close)
 //! instead of performing I/O itself: the host owns the sockets and
-//! answers the requests, whatever the runtime (blocking, async, in-memory
-//! tests). The `client` feature gates the coroutines, the layer and the
+//! answers the requests, whatever the runtime, blocking or async. The
+//! `client` feature gates the coroutines, the layer and the
 //! commands an application runs on its io-free catalogue; the crate
 //! builds no host of its own.
 //!

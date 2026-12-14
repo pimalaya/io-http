@@ -281,6 +281,7 @@ impl HttpSendParams {
 /// use core::{error::Error, fmt};
 ///
 /// use io_http::coroutine::{HttpSendError, http_send_error};
+/// use io_net::NetError;
 ///
 /// #[derive(Debug)]
 /// enum ApiError {
@@ -315,7 +316,7 @@ impl HttpSendParams {
 ///     }
 /// }
 ///
-/// let lost = HttpSendError::Net(io_net::NetError::Eof);
+/// let lost = HttpSendError::Net(NetError::Eof);
 /// let err = ApiError::Transport(Box::new(lost));
 /// assert!(err.http_send_error().is_some());
 /// assert!(ApiError::Status(500).http_send_error().is_none());
@@ -656,4 +657,223 @@ pub async fn http_redirect_follow<V: Yields<HttpRedirectDecide>>(
     });
 
     Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{error::Error, fmt};
+
+    use alloc::{boxed::Box, format, string::ToString, sync::Arc, vec, vec::Vec};
+
+    use io_net::{NetError, connect::NetProfile};
+    use url::Url;
+
+    use crate::{
+        client::error::HttpClientError,
+        coroutine::*,
+        rfc1945::send::Http10SendError,
+        rfc8615::well_known::HttpWellKnownError,
+        rfc9110::{
+            request::{HttpRequest, HttpRequestError},
+            status::HttpStatusCode,
+        },
+        rfc9112::{
+            chunk::Http11ChunksReadError, chunk_stream::Http11ChunksReadStreamError,
+            read_headers::Http11HeadersReadError, send::Http11SendError,
+        },
+    };
+
+    #[derive(Debug)]
+    struct PlatformError;
+
+    impl fmt::Display for PlatformError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("platform failure")
+        }
+    }
+
+    impl Error for PlatformError {}
+
+    #[derive(Debug)]
+    enum ApiError {
+        Status(u16),
+        Client(HttpClientError),
+    }
+
+    impl fmt::Display for ApiError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Status(status) => write!(f, "API status {status}"),
+                Self::Client(_) => f.write_str("API call failed"),
+            }
+        }
+    }
+
+    impl Error for ApiError {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            match self {
+                Self::Status(_) => None,
+                Self::Client(err) => Some(err),
+            }
+        }
+    }
+
+    fn params() -> HttpSendParams {
+        HttpSendParams::new(HttpRequest::get(Url::parse("http://example.com/").unwrap()))
+    }
+
+    /// A redirect from `http://example.com/` to `to`, proposing
+    /// `proposed`.
+    fn decide(to: &str, proposed: HttpRedirectDecision) -> HttpRedirectDecideParams {
+        HttpRedirectDecideParams {
+            status: HttpStatusCode(302),
+            method: "GET".into(),
+            from: Url::parse("http://example.com/").unwrap(),
+            to: Url::parse(to).unwrap(),
+            same_origin: false,
+            proposed,
+        }
+    }
+
+    /// Every refusal reads as refused, every failure of the exchange
+    /// does not, whoever answered.
+    #[test]
+    fn is_refused_tells_a_refusal_from_a_failure() {
+        let refused = [
+            HttpSendError::UrlUnsupportedScheme("ftp".into()),
+            HttpSendError::UrlMissingHost,
+            HttpSendError::UnknownStream(HttpStream(1)),
+            HttpSendError::Send(Http11SendError::InvalidRequest(
+                HttpRequestError::InvalidMethod("GE T".into()),
+            )),
+        ];
+
+        for err in &refused {
+            assert!(err.is_refused(), "{err:?}");
+        }
+
+        let failed = [
+            HttpSendError::Connect(NetError::TimedOut),
+            HttpSendError::Net(NetError::Eof),
+            HttpSendError::Net(NetError::Interrupted),
+            HttpSendError::Send(Http11SendError::Eof),
+            HttpSendError::Send(Http11SendError::BodyTooLarge(1)),
+        ];
+
+        for err in &failed {
+            assert!(!err.is_refused(), "{err:?}");
+        }
+    }
+
+    /// The URLs of a redirect to decide print redacted.
+    #[test]
+    fn redirect_decide_params_debug_redacts_the_urls() {
+        let to = "https://alice:hunter2@other.example/?token=s3cr3t";
+        let mut params = decide(to, HttpRedirectDecision::Stop);
+        params.from = Url::parse("https://example.com/?code=abc123").unwrap();
+
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(!debug.contains("abc123"), "{debug}");
+        assert!(debug.contains("other.example"), "{debug}");
+    }
+
+    #[test]
+    fn set_profile_stamps_the_exchanges_only() {
+        let profile = NetProfile(3);
+        let decision = HttpRedirectDecision::Stop;
+
+        let mut asks = [
+            HttpYield::Send(params()),
+            HttpYield::StreamOpen(params()),
+            HttpYield::StreamRead(HttpStream(1)),
+            HttpYield::StreamClose(HttpStream(1)),
+            HttpYield::RedirectDecide(decide("http://other.example/", decision)),
+        ];
+
+        for ask in &mut asks {
+            ask.set_profile(profile);
+        }
+
+        let [HttpYield::Send(send), HttpYield::StreamOpen(open), ..] = &asks else {
+            unreachable!();
+        };
+
+        assert_eq!(send.profile, profile);
+        assert_eq!(open.profile, profile);
+        assert!(matches!(asks[2], HttpYield::StreamRead(HttpStream(1))));
+        assert!(matches!(asks[3], HttpYield::StreamClose(HttpStream(1))));
+    }
+
+    /// The walk finds the failure of the exchange wherever it lies in the
+    /// chain, behind an [`HttpClientError`] too, and nothing for a refusal
+    /// or a chain without an exchange.
+    #[test]
+    fn http_send_error_finds_a_failure_never_a_refusal() {
+        let lost = || HttpSendError::Net(NetError::Eof);
+        let refused = || HttpSendError::UrlMissingHost;
+        let client = |err| ApiError::Client(HttpClientError::Send(err));
+
+        let found: [&(dyn Error + 'static); 3] =
+            [&lost(), &client(lost()), &HttpWellKnownError::Send(lost())];
+
+        for err in found {
+            let send = http_send_error(err);
+            assert!(matches!(send, Some(HttpSendError::Net(_))), "{err:?}");
+        }
+
+        let none: [&(dyn Error + 'static); 5] = [
+            &refused(),
+            &client(refused()),
+            &ApiError::Status(500),
+            &HttpClientError::StreamingNotChunked(200),
+            &NetError::Eof,
+        ];
+
+        for err in none {
+            assert!(http_send_error(err).is_none(), "{err:?}");
+        }
+
+        assert!(HttpClientError::Send(lost()).http_send_error().is_some());
+        assert!(HttpClientError::Send(refused()).http_send_error().is_none());
+    }
+
+    /// Each message of a chain says its own level once: none repeats the
+    /// message of the error its `source` returns (GUIDELINES crate-009).
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let failed = || NetError::Failed(Arc::new(PlatformError));
+        let invalid = || HttpRequestError::InvalidMethod("G T".into());
+        let chunks = || Http11ChunksReadError::Net(failed());
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(HttpSendError::Connect(failed())),
+            Box::new(HttpSendError::Net(failed())),
+            Box::new(HttpSendError::Send(Http11SendError::ReadChunks(chunks()))),
+            Box::new(Http11SendError::Net(failed())),
+            Box::new(Http11SendError::ReadChunks(chunks())),
+            Box::new(Http11SendError::InvalidRequest(invalid())),
+            Box::new(Http10SendError::Net(failed())),
+            Box::new(Http10SendError::InvalidRequest(invalid())),
+            Box::new(Http11HeadersReadError::Net(failed())),
+            Box::new(Http11ChunksReadStreamError::Net(failed())),
+            Box::new(HttpWellKnownError::Send(HttpSendError::Net(failed()))),
+            Box::new(HttpClientError::Send(HttpSendError::Connect(failed()))),
+        ];
+
+        for err in errors {
+            let mut cur: Option<&dyn Error> = Some(err.as_ref());
+            let mut chain = Vec::new();
+
+            while let Some(err) = cur {
+                chain.push(err.to_string());
+                cur = err.source();
+            }
+
+            for pair in chain.windows(2) {
+                assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
+            }
+        }
+    }
 }

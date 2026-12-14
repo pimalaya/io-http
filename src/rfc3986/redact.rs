@@ -147,14 +147,90 @@ fn path_query_fmt(f: &mut fmt::Formatter<'_>, path: &str, query: Option<&str>) -
     Ok(())
 }
 
-#[cfg(all(test, feature = "url"))]
+#[cfg(test)]
 mod tests {
-    use alloc::format;
+    use alloc::{
+        format,
+        string::{String, ToString},
+    };
 
+    #[cfg(feature = "url")]
     use url::Url;
 
     use crate::rfc3986::redact::*;
 
+    #[cfg(feature = "url")]
+    const SECRETS: [&str; 4] = ["alice", "hunter2", "s3cr3t", "frag"];
+
+    fn shown(reference: &str) -> (String, String) {
+        let log = HttpUrlLog(reference);
+        (log.to_string(), format!("{log:?}"))
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn userinfo_query_values_and_fragment_redacted() {
+        let url = "https://alice:hunter2@example.com:8443/a/b?token=s3cr3t&page=2&bare#frag";
+        let (display, debug) = shown(url);
+
+        let expected = "https://[REDACTED]@example.com:8443/a/b\
+                        ?token=[REDACTED]&page=[REDACTED]&[REDACTED]";
+        assert_eq!(display, expected);
+        assert_eq!(debug, format!("\"{expected}\""));
+
+        for secret in SECRETS {
+            assert!(!display.contains(secret), "{secret} in {display}");
+        }
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn url_without_secrets_kept() {
+        let (display, debug) = shown("http://example.com/a/b");
+        assert_eq!(display, "http://example.com/a/b");
+        assert_eq!(debug, "\"http://example.com/a/b\"");
+    }
+
+    /// Without the `url` feature an absolute URL parses as nothing, so it is
+    /// redacted whole, never shown.
+    #[cfg(not(feature = "url"))]
+    #[test]
+    fn absolute_url_redacted_whole_without_url() {
+        let urls = [
+            "https://alice:hunter2@example.com:8443/a/b?token=s3cr3t#frag",
+            "http://example.com/a/b",
+        ];
+
+        for url in urls {
+            let (display, debug) = shown(url);
+            assert_eq!(display, "[REDACTED]");
+            assert_eq!(debug, "\"[REDACTED]\"");
+        }
+    }
+
+    #[test]
+    fn path_reference_keeps_its_path() {
+        let (display, debug) = shown("/x?token=s3cr3t#frag");
+        assert_eq!(display, "/x?token=[REDACTED]");
+        assert_eq!(debug, "\"/x?token=[REDACTED]\"");
+    }
+
+    #[test]
+    fn other_references_redacted_whole() {
+        for reference in ["//alice:hunter2@example.com/x", "x?token=s3cr3t", "hunter2"] {
+            let (display, debug) = shown(reference);
+            assert_eq!(display, "[REDACTED]");
+            assert_eq!(debug, "\"[REDACTED]\"");
+        }
+    }
+
+    #[test]
+    fn control_characters_of_a_reference_escaped() {
+        let (display, _) = shown("/x\r\nforged\"line?a\nb=c");
+        assert_eq!(display, "/x\\r\\nforged\\\"line?a\\nb=[REDACTED]");
+    }
+
+    #[cfg(feature = "url")]
     #[test]
     fn same_as_the_parsed_url_debug() {
         let url = "https://alice@[::1]:8443/x?token=s3cr3t";

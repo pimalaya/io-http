@@ -173,3 +173,136 @@ impl PartialEq for HttpAuthBasic {
 }
 
 impl Eq for HttpAuthBasic {}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use secrecy::{ExposeSecret, SecretString};
+
+    use crate::rfc7617::basic::*;
+
+    fn basic(username: &str, password: &str) -> HttpAuthBasic {
+        HttpAuthBasic::new(username, SecretString::from(password)).unwrap()
+    }
+
+    #[test]
+    fn to_authorization_rfc_test_vector() {
+        let creds = basic("Aladdin", "open sesame");
+        assert_eq!(
+            creds.to_authorization(),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+    }
+
+    #[test]
+    fn to_authorization_has_basic_prefix() {
+        let creds = basic("user", "pass");
+        assert!(creds.to_authorization().starts_with("Basic "));
+    }
+
+    /// The value is built at its exact size, so no reallocation left a
+    /// copy of the encoded credentials behind.
+    #[test]
+    fn to_authorization_is_sized_exactly() {
+        let value = basic("Aladdin", "open sesame").to_authorization();
+        assert_eq!(value.capacity(), value.len());
+    }
+
+    /// With room for the value, the buffer it is appended to is not
+    /// reallocated.
+    #[test]
+    fn write_authorization_fills_its_room() {
+        let creds = basic("user", "pass");
+        let mut out = Vec::with_capacity(creds.authorization_len());
+        let room = out.capacity();
+        creds.write_authorization(&mut out);
+        assert_eq!(out.capacity(), room);
+        assert_eq!(out, creds.to_authorization().as_bytes());
+    }
+
+    /// RFC 7617 §2: the user-id ends at the first colon, so a username
+    /// cannot hold one.
+    #[test]
+    fn username_with_colon_is_refused() {
+        let creds = HttpAuthBasic::new("a:b", SecretString::from("pass"));
+        assert_eq!(creds.err(), Some(HttpAuthBasicError::UsernameColon));
+    }
+
+    #[test]
+    fn to_authorization_empty_password() {
+        let creds = basic("user", "");
+        let value = creds.to_authorization();
+        let decoded = HttpAuthBasic::from_authorization(&value).unwrap();
+        assert_eq!(decoded.username, "user");
+        assert_eq!(decoded.password.expose_secret(), "");
+    }
+
+    #[test]
+    fn from_authorization_roundtrip() {
+        let original = basic("user@example.com", "p@$$w0rd!");
+        let header = original.to_authorization();
+        let parsed = HttpAuthBasic::from_authorization(&header).unwrap();
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn from_authorization_colon_in_password() {
+        let original = basic("user", "pa:ss:word");
+        let parsed = HttpAuthBasic::from_authorization(&original.to_authorization()).unwrap();
+        assert_eq!(parsed.username, "user");
+        assert_eq!(parsed.password.expose_secret(), "pa:ss:word");
+    }
+
+    #[test]
+    fn from_authorization_missing_prefix() {
+        assert!(matches!(
+            HttpAuthBasic::from_authorization("Bearer token"),
+            Err(HttpAuthBasicError::MissingPrefix)
+        ));
+    }
+
+    #[test]
+    fn from_authorization_invalid_base64() {
+        assert!(matches!(
+            HttpAuthBasic::from_authorization("Basic !!!not-b64!!!"),
+            Err(HttpAuthBasicError::InvalidBase64)
+        ));
+    }
+
+    /// The payload decodes leniently: a missing padding is accepted, data
+    /// after the padding is not.
+    #[test]
+    fn from_authorization_lenient_padding() {
+        // NOTE: base64("u:p") = "dTpw", base64("u:") = "dTo=".
+        let parsed = HttpAuthBasic::from_authorization("Basic dTo").unwrap();
+        assert_eq!(parsed.username, "u");
+        assert_eq!(parsed.password.expose_secret(), "");
+
+        assert!(matches!(
+            HttpAuthBasic::from_authorization("Basic dTo=dTpw"),
+            Err(HttpAuthBasicError::InvalidBase64)
+        ));
+    }
+
+    #[test]
+    fn from_authorization_missing_colon() {
+        // NOTE: base64("nocolon") = "bm9jb2xvbg=="
+        assert!(matches!(
+            HttpAuthBasic::from_authorization("Basic bm9jb2xvbg=="),
+            Err(HttpAuthBasicError::MissingColon)
+        ));
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let creds = basic("alice", "hunter2");
+        let debug = format!("{creds:?}");
+        assert!(
+            !debug.contains("hunter2"),
+            "password must not appear in debug"
+        );
+        assert!(debug.contains("[REDACTED]"));
+        assert!(debug.contains("alice"), "username must appear in debug");
+    }
+}

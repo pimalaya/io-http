@@ -194,9 +194,16 @@ fn is_reg_name(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use core::error::Error;
+
+    use alloc::string::ToString;
+
     use secrecy::SecretString;
 
-    use crate::{rfc7617::basic::HttpAuthBasic, rfc9112::connect::*};
+    use crate::{
+        rfc7617::basic::HttpAuthBasic,
+        rfc9112::{connect::*, read_headers::Http11HeadersReadError},
+    };
 
     /// No reallocation leaves a copy of the credentials behind.
     #[test]
@@ -207,5 +214,91 @@ mod tests {
 
         let request = http_connect_request("h:1", None);
         assert_eq!(request.capacity(), request.len());
+    }
+
+    fn basic(username: &str, password: &str) -> HttpAuthBasic {
+        HttpAuthBasic::new(username, SecretString::from(password)).unwrap()
+    }
+
+    #[test]
+    fn request_authority_form_no_auth() {
+        let authority = http_authority("imap.example.com", 993).unwrap();
+        let request = http_connect_request(&authority, None);
+
+        assert_eq!(
+            request,
+            b"CONNECT imap.example.com:993 HTTP/1.1\r\nHost: imap.example.com:993\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn request_includes_basic_auth() {
+        let request = http_connect_request("h:1", Some(&basic("user", "pass")));
+        assert_eq!(
+            request,
+            b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+        );
+
+        let request = http_connect_request("h:1", Some(&basic("a", "b1")));
+        assert_eq!(
+            request,
+            b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic YTpiMQ==\r\n\r\n"
+        );
+    }
+
+    /// RFC 7617 lets the user-id be empty: the pair is then `:password`.
+    #[test]
+    fn empty_username_is_sent() {
+        let request = http_connect_request("h:1", Some(&basic("", "pass")));
+        assert_eq!(
+            request,
+            b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic OnBhc3M=\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn ipv6_host_is_bracketed() {
+        for host in ["2001:db8::1", "[2001:db8::1]"] {
+            let authority = http_authority(host, 443).unwrap();
+            assert_eq!(authority, "[2001:db8::1]:443", "host: {host:?}");
+        }
+    }
+
+    #[test]
+    fn host_outside_the_grammar_is_rejected() {
+        let hosts = [
+            "h:1 HTTP/1.1\r\nX-Injected: 1\r\n\r\n",
+            "",
+            "a b",
+            "a\tb",
+            "a/b",
+            "user@h",
+            "h:1",
+            "[::1",
+            "[h]",
+            "a%2",
+            "h\u{e9}",
+        ];
+
+        for host in hosts {
+            let err = http_authority(host, 1).unwrap_err();
+
+            assert!(
+                matches!(err, Http11ConnectError::InvalidHost),
+                "host: {host:?}, got {err:?}"
+            );
+        }
+    }
+
+    /// An error says its own level, its cause left to its source.
+    #[test]
+    fn error_message_says_its_level_once() {
+        let err = Http11ConnectError::Head(Http11HeadersReadError::Eof);
+
+        assert_eq!(
+            err.to_string(),
+            "HTTP CONNECT failed: invalid response head"
+        );
+        assert!(err.source().is_some());
     }
 }

@@ -16,7 +16,7 @@ use core::{
     pin::{Pin, pin},
 };
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec};
 
 use io_free::{
     buffer::ReadBufferNone,
@@ -25,10 +25,8 @@ use io_free::{
     vocab,
 };
 use io_http::{
-    client::error::HttpClientError,
     coroutine::*,
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
-    rfc9112::send::Http11SendError,
 };
 use io_net::{NetError, connect::NetProfile};
 use url::Url;
@@ -43,30 +41,6 @@ impl fmt::Display for PlatformError {
 }
 
 impl Error for PlatformError {}
-
-#[derive(Debug)]
-enum ApiError {
-    Status(u16),
-    Client(HttpClientError),
-}
-
-impl fmt::Display for ApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Status(status) => write!(f, "API status {status}"),
-            Self::Client(_) => f.write_str("API call failed"),
-        }
-    }
-}
-
-impl Error for ApiError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Status(_) => None,
-            Self::Client(err) => Some(err),
-        }
-    }
-}
 
 vocab! {
     Outer, OuterYield, OuterOutput {
@@ -191,39 +165,6 @@ fn a_host_fails_an_exchange_with_its_own_error() {
 
     assert!(err.downcast_ref::<PlatformError>().is_some());
 }
-
-/// Every refusal reads as refused, every failure of the exchange
-/// does not, whoever answered.
-#[test]
-fn is_refused_tells_a_refusal_from_a_failure() {
-    use io_http::rfc9110::request::HttpRequestError;
-
-    let refused = [
-        HttpSendError::UrlUnsupportedScheme("ftp".into()),
-        HttpSendError::UrlMissingHost,
-        HttpSendError::UnknownStream(HttpStream(1)),
-        HttpSendError::Send(Http11SendError::InvalidRequest(
-            HttpRequestError::InvalidMethod("GE T".into()),
-        )),
-    ];
-
-    for err in &refused {
-        assert!(err.is_refused(), "{err:?}");
-    }
-
-    let failed = [
-        HttpSendError::Connect(NetError::TimedOut),
-        HttpSendError::Net(NetError::Eof),
-        HttpSendError::Net(NetError::Interrupted),
-        HttpSendError::Send(Http11SendError::Eof),
-        HttpSendError::Send(Http11SendError::BodyTooLarge(1)),
-    ];
-
-    for err in &failed {
-        assert!(!err.is_refused(), "{err:?}");
-    }
-}
-
 /// A request to `url` with `method`, carrying credentials and a `Host`
 /// of its own.
 fn sent(method: &str, url: &str) -> HttpSendParams {
@@ -245,7 +186,7 @@ fn redirect(status: u16, location: &str) -> HttpResponse {
     HttpResponse {
         status: HttpStatusCode(status),
         version: "HTTP/1.1".into(),
-        headers: alloc::vec![("location".into(), location.into())],
+        headers: vec![("location".into(), location.into())],
         body: Vec::new(),
     }
 }
@@ -496,133 +437,6 @@ fn redirect_follow_on_another_response_never_asks() {
     }
 }
 
-/// The URLs of a redirect to decide print redacted.
-#[test]
-fn redirect_decide_params_debug_redacts_the_urls() {
-    let to = "https://alice:hunter2@other.example/?token=s3cr3t";
-    let mut params = decide(to, HttpRedirectDecision::Stop);
-    params.from = Url::parse("https://example.com/?code=abc123").unwrap();
-
-    let debug = alloc::format!("{params:?}");
-    assert!(!debug.contains("hunter2"), "{debug}");
-    assert!(!debug.contains("s3cr3t"), "{debug}");
-    assert!(!debug.contains("abc123"), "{debug}");
-    assert!(debug.contains("other.example"), "{debug}");
-}
-
-#[test]
-fn set_profile_stamps_the_exchanges_only() {
-    let profile = NetProfile(3);
-    let decision = HttpRedirectDecision::Stop;
-
-    let mut asks = [
-        HttpYield::Send(params()),
-        HttpYield::StreamOpen(params()),
-        HttpYield::StreamRead(HttpStream(1)),
-        HttpYield::StreamClose(HttpStream(1)),
-        HttpYield::RedirectDecide(decide("http://other.example/", decision)),
-    ];
-
-    for ask in &mut asks {
-        ask.set_profile(profile);
-    }
-
-    let [HttpYield::Send(send), HttpYield::StreamOpen(open), ..] = &asks else {
-        unreachable!();
-    };
-
-    assert_eq!(send.profile, profile);
-    assert_eq!(open.profile, profile);
-    assert!(matches!(asks[2], HttpYield::StreamRead(HttpStream(1))));
-    assert!(matches!(asks[3], HttpYield::StreamClose(HttpStream(1))));
-}
-
-/// The walk finds the failure of the exchange wherever it lies in the
-/// chain, behind an [`HttpClientError`] too, and nothing for a refusal
-/// or a chain without an exchange.
-#[test]
-fn http_send_error_finds_a_failure_never_a_refusal() {
-    let lost = || HttpSendError::Net(NetError::Eof);
-    let refused = || HttpSendError::UrlMissingHost;
-    let client = |err| ApiError::Client(HttpClientError::Send(err));
-
-    let found: [&(dyn Error + 'static); 3] = [
-        &lost(),
-        &client(lost()),
-        &io_http::rfc8615::well_known::HttpWellKnownError::Send(lost()),
-    ];
-
-    for err in found {
-        let send = http_send_error(err);
-        assert!(matches!(send, Some(HttpSendError::Net(_))), "{err:?}");
-    }
-
-    let none: [&(dyn Error + 'static); 5] = [
-        &refused(),
-        &client(refused()),
-        &ApiError::Status(500),
-        &HttpClientError::StreamingNotChunked(200),
-        &NetError::Eof,
-    ];
-
-    for err in none {
-        assert!(http_send_error(err).is_none(), "{err:?}");
-    }
-
-    assert!(HttpClientError::Send(lost()).http_send_error().is_some());
-    assert!(HttpClientError::Send(refused()).http_send_error().is_none());
-}
-
-/// Each message of a chain says its own level once: none repeats the
-/// message of the error its `source` returns (GUIDELINES crate-009).
-#[test]
-fn no_error_message_repeats_its_source() {
-    use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
-
-    use io_http::{
-        rfc1945::send::Http10SendError,
-        rfc8615::well_known::HttpWellKnownError,
-        rfc9110::request::HttpRequestError,
-        rfc9112::{
-            chunk::Http11ChunksReadError, chunk_stream::Http11ChunksReadStreamError,
-            read_headers::Http11HeadersReadError,
-        },
-    };
-
-    let failed = || NetError::Failed(Arc::new(PlatformError));
-    let invalid = || HttpRequestError::InvalidMethod("G T".into());
-    let chunks = || Http11ChunksReadError::Net(failed());
-
-    let errors: Vec<Box<dyn Error>> = vec![
-        Box::new(HttpSendError::Connect(failed())),
-        Box::new(HttpSendError::Net(failed())),
-        Box::new(HttpSendError::Send(Http11SendError::ReadChunks(chunks()))),
-        Box::new(Http11SendError::Net(failed())),
-        Box::new(Http11SendError::ReadChunks(chunks())),
-        Box::new(Http11SendError::InvalidRequest(invalid())),
-        Box::new(Http10SendError::Net(failed())),
-        Box::new(Http10SendError::InvalidRequest(invalid())),
-        Box::new(Http11HeadersReadError::Net(failed())),
-        Box::new(Http11ChunksReadStreamError::Net(failed())),
-        Box::new(HttpWellKnownError::Send(HttpSendError::Net(failed()))),
-        Box::new(HttpClientError::Send(HttpSendError::Connect(failed()))),
-    ];
-
-    for err in errors {
-        let mut cur: Option<&dyn Error> = Some(err.as_ref());
-        let mut chain = Vec::new();
-
-        while let Some(err) = cur {
-            chain.push(err.to_string());
-            cur = err.source();
-        }
-
-        for pair in chain.windows(2) {
-            assert!(!pair[0].contains(&pair[1]), "{chain:#?}");
-        }
-    }
-}
-
 mod well_known {
     use core::{
         pin::{Pin, pin},
@@ -662,56 +476,13 @@ mod well_known {
             port: 80,
         };
 
-        let mut steps = alloc::vec![Step::Connect(connect), Step::AnyWrite, Step::Read(reply)];
+        let mut steps = vec![Step::Connect(connect), Step::AnyWrite, Step::Read(reply)];
 
         if closed {
             steps.push(Step::Close(HANDLE));
         }
 
         script(http_layer(Io::<Net>::new(), inner, &mut layer), &steps).output
-    }
-
-    #[test]
-    fn prepare_request_sets_well_known_path() {
-        let req = http_well_known_request("http://example.com", "caldav").unwrap();
-        assert_eq!(req.url.path(), "/.well-known/caldav");
-    }
-
-    #[test]
-    fn prepare_request_preserves_scheme_and_host() {
-        let req = http_well_known_request("https://example.com", "carddav").unwrap();
-        assert_eq!(req.url.scheme(), "https");
-        assert_eq!(req.url.host_str(), Some("example.com"));
-    }
-
-    #[test]
-    fn prepare_request_preserves_port() {
-        let req = http_well_known_request("http://example.com:8080", "oauth").unwrap();
-        assert_eq!(req.url.port(), Some(8080));
-    }
-
-    #[test]
-    fn prepare_request_rejects_invalid_url() {
-        let err = http_well_known_request("not a url", "caldav").unwrap_err();
-        let HttpWellKnownError::InvalidBaseUrl(_, base) = err else {
-            panic!("expected InvalidBaseUrl, got {err:?}");
-        };
-        assert_eq!(base, "not a url");
-    }
-
-    /// A base URL that does not parse may still hold a password: its error
-    /// prints it redacted.
-    #[test]
-    fn invalid_base_url_error_hides_its_password() {
-        let base = "https://alice:hunter2@exa mple.com/";
-        let err = http_well_known_request(base, "caldav").unwrap_err();
-
-        let display = alloc::format!("{err}");
-        let debug = alloc::format!("{err:?}");
-
-        assert!(!display.contains("hunter2"), "{display}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(matches!(err, HttpWellKnownError::InvalidBaseUrl(_, b) if b == base));
     }
 
     #[test]
@@ -745,25 +516,6 @@ mod well_known {
             ),
             "expected Send(InvalidContentLength), got {err:?}",
         );
-    }
-
-    /// A probe redirected to a URL holding a password and a token prints
-    /// neither.
-    #[test]
-    fn debug_redacts_the_redirect_userinfo_and_query() {
-        let reply = b"HTTP/1.1 302 Found\r\n\
-                      Location: https://alice:hunter2@other.example.com/x?token=s3cr3t\r\n\
-                      Content-Length: 0\r\n\r\n";
-        let out = probe(reply, false).unwrap();
-        assert_eq!(
-            out.redirect_url.as_ref().unwrap().password(),
-            Some("hunter2")
-        );
-
-        let debug = alloc::format!("{out:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains("other.example.com/x"), "{debug}");
     }
 
     fn tcp(host: &str) -> Step<'static> {
@@ -839,28 +591,7 @@ mod well_known {
 
     const FOUND_SAME: &[u8] = b"HTTP/1.1 301 Moved Permanently\r\n\
                                 Location: /dav/\r\nContent-Length: 0\r\n\r\n";
-    const FOUND_OTHER: &[u8] = b"HTTP/1.1 302 Found\r\n\
-                                 Location: http://other.example/dav/\r\n\
-                                 Content-Length: 0\r\n\r\n";
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-
-    /// Left to the layer, a probe proposing to stop surfaces its redirect
-    /// as it always did: the proposal is the decision.
-    #[test]
-    fn layer_answers_the_probe_with_its_proposal() {
-        let steps = [tcp("example.com"), Step::AnyWrite, Step::Read(FOUND_SAME)];
-        let request = http_well_known_request("http://example.com", "caldav").unwrap();
-        let inner = pin!(http_well_known(
-            Io::<Http>::new(),
-            HttpSendParams::new(request)
-        ));
-        let mut layer = HttpLayer::default();
-        let run = script(http_layer(Io::<Net>::new(), inner, &mut layer), &steps);
-
-        let out = run.output.unwrap();
-        assert_eq!(*out.response.status, 301);
-        assert_eq!(out.redirect_url.unwrap().path(), "/dav/");
-    }
 
     /// A host deciding to follow with the credentials makes the probe send
     /// them to the target, its `Host` taken from the target.
@@ -893,38 +624,6 @@ mod well_known {
         assert!(next.contains("Authorization: Bearer s3cr3t"), "{next}");
         assert!(next.contains("Cookie: sid=abc123"), "{next}");
         assert!(next.contains("Accept: */*"), "{next}");
-    }
-
-    /// A host deciding to follow without the credentials makes the probe
-    /// drop them, and only them, from the next request.
-    #[test]
-    fn host_following_without_auth_drops_the_credentials() {
-        let steps = [
-            tcp("example.com"),
-            Step::AnyWrite,
-            Step::Read(FOUND_OTHER),
-            tcp("other.example"),
-            Step::AnyWrite,
-            Step::Read(OK),
-        ];
-
-        let run = probe_deciding(HttpRedirectDecision::FollowWithoutAuth, &steps);
-        let out = run.output.unwrap();
-
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(
-            out.redirect_url.unwrap().as_str(),
-            "http://other.example/dav/"
-        );
-        assert!(!out.same_origin);
-        assert!(!run.asked[0].same_origin);
-
-        let (first, next) = run.written.split_once("GET /dav/ ").unwrap();
-        assert!(first.contains("Authorization: Bearer s3cr3t"), "{first}");
-        assert!(!next.contains("Authorization"), "{next}");
-        assert!(!next.contains("Cookie"), "{next}");
-        assert!(next.contains("Accept: */*"), "{next}");
-        assert!(next.contains("host: other.example"), "{next}");
     }
 
     /// The probe follows five redirects at most, its host deciding to

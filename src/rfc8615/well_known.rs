@@ -181,3 +181,80 @@ where
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, vec::Vec};
+
+    use url::Url;
+
+    use crate::{
+        rfc8615::well_known::*,
+        rfc9110::{response::HttpResponse, status::HttpStatusCode},
+    };
+
+    #[test]
+    fn prepare_request_sets_well_known_path() {
+        let req = http_well_known_request("http://example.com", "caldav").unwrap();
+        assert_eq!(req.url.path(), "/.well-known/caldav");
+    }
+
+    #[test]
+    fn prepare_request_preserves_scheme_and_host() {
+        let req = http_well_known_request("https://example.com", "carddav").unwrap();
+        assert_eq!(req.url.scheme(), "https");
+        assert_eq!(req.url.host_str(), Some("example.com"));
+    }
+
+    #[test]
+    fn prepare_request_preserves_port() {
+        let req = http_well_known_request("http://example.com:8080", "oauth").unwrap();
+        assert_eq!(req.url.port(), Some(8080));
+    }
+
+    #[test]
+    fn prepare_request_rejects_invalid_url() {
+        let err = http_well_known_request("not a url", "caldav").unwrap_err();
+        let HttpWellKnownError::InvalidBaseUrl(_, base) = err else {
+            panic!("expected InvalidBaseUrl, got {err:?}");
+        };
+        assert_eq!(base, "not a url");
+    }
+
+    /// A base URL that does not parse may still hold a password: its error
+    /// prints it redacted.
+    #[test]
+    fn invalid_base_url_error_hides_its_password() {
+        let base = "https://alice:hunter2@exa mple.com/";
+        let err = http_well_known_request(base, "caldav").unwrap_err();
+
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+
+        assert!(!display.contains("hunter2"), "{display}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(matches!(err, HttpWellKnownError::InvalidBaseUrl(_, b) if b == base));
+    }
+
+    /// A probe redirected to a URL holding a password and a token prints
+    /// neither.
+    #[test]
+    fn debug_redacts_the_redirect_userinfo_and_query() {
+        let to = "https://alice:hunter2@other.example.com/x?token=s3cr3t";
+        let out = HttpWellKnownOutput {
+            response: HttpResponse {
+                status: HttpStatusCode(302),
+                version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            same_origin: false,
+            redirect_url: Some(Url::parse(to).unwrap()),
+        };
+
+        let debug = format!("{out:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("other.example.com/x"), "{debug}");
+    }
+}

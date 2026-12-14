@@ -14,7 +14,7 @@ use io_http::{
     rfc9112::send::http11_send,
 };
 use io_net::Net;
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{LevelFilter, Log, Metadata, Record, set_logger, set_max_level};
 use url::Url;
 
 use crate::scripted::{HANDLE, exchange};
@@ -37,8 +37,8 @@ impl Log for Capture {
 
 #[test]
 fn no_credential_in_logs() {
-    log::set_logger(&Capture).unwrap();
-    log::set_max_level(LevelFilter::Trace);
+    set_logger(&Capture).unwrap();
+    set_max_level(LevelFilter::Trace);
 
     let url = "http://user:URLPASSWORD@example.com/path?token=QUERYSECRET&page=2";
     let request = HttpRequest::get(Url::parse(url).unwrap())

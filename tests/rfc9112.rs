@@ -44,13 +44,6 @@ fn test(response: &'static [u8]) -> Sent {
     test_once(new_request(), HttpSendOptions::default(), response)
 }
 
-/// The redirect `sent` points to, with its response.
-fn redirect(sent: Sent) -> Option<(HttpRedirect, HttpSendOutput)> {
-    let out = sent.ok()?;
-    let redirect = HttpRedirect::from_response(&url(), &out.response)?;
-    Some((redirect, out))
-}
-
 #[test]
 fn http10_response_version_and_connection() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -87,10 +80,17 @@ fn body_chunked() {
 
 #[test]
 fn body_read_to_eof() {
-    let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world";
+    let reads: [&[u8]; 2] = [
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello ",
+        b"world",
+    ];
+    let request = new_request();
+    let send = http11_send(IO, HANDLE, &request, HttpSendOptions::default());
 
-    match test(response) {
-        Ok(out) => assert_eq!(out.response.body, b"hello world"),
+    match exchange(send, &reads).output {
+        Ok(out) => {
+            assert_eq!(out.response.body, b"hello world");
+        }
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -154,66 +154,6 @@ fn keep_alive_false_on_connection_close() {
 }
 
 #[test]
-fn redirect_301_emits_redirect_yield() {
-    let response =
-        b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://example.com/new\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, out)) => {
-            assert_eq!(redirect.url.as_str(), "http://example.com/new");
-            assert_eq!(*out.response.status, 301);
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_same_origin() {
-    let response =
-        b"HTTP/1.1 302 Found\r\nLocation: http://example.com/other\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, _)) => assert!(redirect.same_origin),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_cross_origin_different_host() {
-    let response =
-        b"HTTP/1.1 302 Found\r\nLocation: http://other.com/\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, _)) => assert!(!redirect.same_origin),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_cross_origin_different_scheme() {
-    let response =
-        b"HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, _)) => assert!(!redirect.same_origin),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_without_location_falls_through_to_ok() {
-    let response = b"HTTP/1.1 301 Moved Permanently\r\nContent-Length: 0\r\n\r\n";
-
-    match test(response) {
-        Ok(out) => {
-            assert_eq!(*out.response.status, 301);
-            assert!(HttpRedirect::from_response(&url(), &out.response).is_none());
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
 fn err_on_malformed_headers() {
     let response = b"NOT HTTP AT ALL\r\n\r\n";
 
@@ -230,22 +170,6 @@ fn test_chunks(encoded: &[u8]) -> Vec<u8> {
         Ok(body) => body,
         Err(err) => panic!("unexpected error: {err}"),
     }
-}
-
-/// Test case from the Russian Wikipedia page on chunked transfer
-/// encoding:
-/// <https://ru.wikipedia.org/wiki/Chunked_transfer_encoding>
-#[test]
-fn chunks_wiki_ru() {
-    let encoded = concat!(
-        "9\r\n",
-        "chunk 1, \r\n",
-        "7\r\n",
-        "chunk 2\r\n",
-        "0\r\n",
-        "\r\n",
-    );
-    assert_eq!(test_chunks(encoded.as_bytes()), b"chunk 1, chunk 2");
 }
 
 /// Test case from the French Wikipedia page on chunked transfer
@@ -272,34 +196,6 @@ fn chunks_wiki_fr() {
         "sans saut de ligne",
     );
     assert_eq!(test_chunks(encoded.as_bytes()), expected.as_bytes());
-}
-
-/// Test case from the frewsxcv/rust-chunked-transfer repository:
-/// <https://github.com/frewsxcv/rust-chunked-transfer/blob/main/src/decoder.rs>
-#[test]
-fn chunks_github_frewsxcv() {
-    assert_eq!(
-        test_chunks(b"3\r\nhel\r\nb\r\nlo world!!!\r\n0\r\n\r\n"),
-        b"hello world!!!"
-    );
-}
-
-#[test]
-fn chunks_single() {
-    assert_eq!(test_chunks(b"5\r\nhello\r\n0\r\n\r\n"), b"hello");
-}
-
-#[test]
-fn chunks_empty_body() {
-    assert_eq!(test_chunks(b"0\r\n\r\n"), b"");
-}
-
-#[test]
-fn chunks_extension_ignored() {
-    assert_eq!(
-        test_chunks(b"5;ext=ignored\r\nhello\r\n0\r\n\r\n"),
-        b"hello"
-    );
 }
 
 #[test]
@@ -718,55 +614,6 @@ fn err_on_header_value_with_line_break_or_nul() {
 }
 
 #[test]
-fn err_on_header_name_not_token() {
-    for name in ["", "X A", "X-A:", "X-A\r\nX-Injected", "X-\u{e9}"] {
-        match test_request("GET", &[(name, "1")]) {
-            (Err(Http11SendError::InvalidRequest(HttpRequestError::InvalidHeaderName(got))), w) => {
-                assert_eq!(got, name);
-                assert!(w.is_empty());
-            }
-            other => panic!("expected InvalidHeaderName for {name:?}, got: {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn err_on_method_not_token() {
-    for method in ["", "GET /x HTTP/1.1\r\nX-Injected: 2\r\n\r\nGET", "G ET"] {
-        match test_request(method, &[]) {
-            (Err(Http11SendError::InvalidRequest(HttpRequestError::InvalidMethod(got))), w) => {
-                assert_eq!(got, method);
-                assert!(w.is_empty());
-            }
-            other => panic!("expected InvalidMethod for {method:?}, got: {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn err_on_request_transfer_encoding() {
-    match test_request("POST", &[("Transfer-Encoding", "chunked")]) {
-        (
-            Err(Http11SendError::InvalidRequest(HttpRequestError::UnsupportedTransferEncoding)),
-            w,
-        ) => {
-            assert!(w.is_empty())
-        }
-        other => panic!("expected UnsupportedTransferEncoding, got: {other:?}"),
-    }
-}
-
-#[test]
-fn request_head_of_tokens_is_written() {
-    let headers = [("X-!#$%&'*+-.^_`|~9", "a\tb \u{e9}"), ("Empty", "")];
-    let (_, written) = test_request("M-SEARCH", &headers);
-    let head = String::from_utf8(written).unwrap();
-
-    assert!(head.starts_with("M-SEARCH / HTTP/1.1\r\n"));
-    assert!(head.contains("\r\nX-!#$%&'*+-.^_`|~9: a\tb \u{e9}\r\nEmpty: \r\n"));
-}
-
-#[test]
 fn err_on_final_transfer_coding_identity_after_another() {
     let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\nhello";
 
@@ -1025,24 +872,6 @@ fn transfer_encoding_beside_content_length_never_reusable() {
             assert!(!out.keep_alive, "both framings and reusable");
         }
         other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-/// Only 301, 302, 303, 307 and 308 redirect: a 300, 304 or 305 carrying
-/// a location does not.
-#[test]
-fn redirect_only_from_redirect_statuses() {
-    for status in [300, 301, 302, 303, 304, 305, 306, 307, 308] {
-        let response = io_http::rfc9110::response::HttpResponse {
-            status: io_http::rfc9110::status::HttpStatusCode(status),
-            version: "HTTP/1.1".into(),
-            headers: vec![("location".into(), "/x".into())],
-            body: Vec::new(),
-        };
-
-        let redirect = HttpRedirect::from_response(&url(), &response);
-        let expected = matches!(status, 301 | 302 | 303 | 307 | 308);
-        assert_eq!(redirect.is_some(), expected, "status {status}");
     }
 }
 
@@ -1377,6 +1206,7 @@ mod chunk_stream {
 mod read_headers {
     use io_free::io::Io;
     use io_http::rfc9112::read_headers::*;
+    use io_net::Net;
 
     use crate::scripted::{HANDLE, Step, exchange, script};
 
@@ -1386,7 +1216,7 @@ mod read_headers {
     );
 
     fn read(reads: &[&[u8]], max_len: usize) -> Read {
-        let io = Io::<io_net::Net>::new();
+        let io = Io::<Net>::new();
         let run = exchange(http11_headers_read(io, HANDLE, max_len), reads);
         (run.output, run.unread)
     }
@@ -1404,7 +1234,7 @@ mod read_headers {
 
     #[test]
     fn incomplete_head_wants_read() {
-        let io = Io::<io_net::Net>::new();
+        let io = Io::<Net>::new();
         let steps = [Step::Read(b"HTTP/1.1 200 OK\r\n"), Step::Read(b"\r\n")];
         let run = script(http11_headers_read(io, HANDLE, 64), &steps);
         assert_eq!(*run.output.unwrap().response.status, 200);
@@ -1462,7 +1292,7 @@ mod send {
     use io_http::{
         rfc9110::{
             request::HttpRequest,
-            send::{HttpRedirect, HttpSendOptions, HttpSendOutput},
+            send::{HttpSendOptions, HttpSendOutput},
         },
         rfc9112::send::*,
     };
@@ -1479,39 +1309,6 @@ mod send {
     }
 
     #[test]
-    fn body_chunks_completes() {
-        let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let run = send("https://example.com", &[reply]);
-        assert_eq!(
-            run.written,
-            b"GET / HTTP/1.1\r\nhost: example.com\r\ncontent-length: 0\r\n\r\n"
-        );
-
-        let out = run.output.unwrap();
-        assert_eq!(out.response.version, "HTTP/1.1");
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.body, b"hello world");
-        assert!(run.unread.is_empty());
-        assert!(out.keep_alive);
-    }
-
-    #[test]
-    fn body_length_completes() {
-        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-        let out = send("https://example.com", &[reply]).output.unwrap();
-        assert_eq!(*out.response.status, 200);
-        assert_eq!(out.response.body, b"hello");
-        assert!(out.keep_alive);
-    }
-
-    #[test]
-    fn body_eof_completes() {
-        let reads: [&[u8]; 2] = [b"HTTP/1.1 200 OK\r\n\r\nhello ", b"world"];
-        let out = send("https://example.com", &reads).output.unwrap();
-        assert_eq!(out.response.body, b"hello world");
-    }
-
-    #[test]
     fn invalid_content_length_errors() {
         let reply = b"HTTP/1.1 200 OK\r\nContent-Length: notanumber\r\n\r\n";
         let err = send("https://example.com", &[reply]).output.unwrap_err();
@@ -1519,20 +1316,6 @@ mod send {
             panic!("expected InvalidContentLength, got {err:?}");
         };
         assert_eq!(s, "notanumber");
-    }
-
-    #[test]
-    fn redirect_yields_wants_redirect() {
-        let url = "http://example.com/old";
-        let reply =
-            b"HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n";
-        let out = send(url, &[reply]).output.unwrap();
-        let redirect = HttpRedirect::from_response(&url.try_into().unwrap(), &out.response);
-        let redirect = redirect.expect("a redirect");
-
-        assert_eq!(redirect.url.path(), "/new");
-        assert!(redirect.same_origin);
-        assert!(out.keep_alive);
     }
 
     #[test]

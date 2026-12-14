@@ -109,3 +109,94 @@ impl fmt::Debug for HttpRedirect {
 pub(crate) fn http_same_origin(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && a.host() == b.host() && a.port() == b.port()
 }
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use alloc::{format, vec, vec::Vec};
+
+    use url::Url;
+
+    use crate::rfc9110::{response::HttpResponse, send::*, status::HttpStatusCode};
+
+    /// A redirect to a URL holding a password and a token prints neither.
+    #[test]
+    fn debug_redacts_the_redirect_userinfo_and_query() {
+        let location = "https://alice:hunter2@other.example.com/x?token=s3cr3t";
+        let response = HttpResponse {
+            status: HttpStatusCode(302),
+            version: "HTTP/1.1".into(),
+            headers: vec![("Location".into(), location.into())],
+            body: Vec::new(),
+        };
+
+        let request_url = Url::parse("https://example.com/").unwrap();
+        let redirect = HttpRedirect::from_response(&request_url, &response).unwrap();
+        assert_eq!(redirect.url.as_str(), location);
+
+        let debug = format!("{redirect:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains("other.example.com/x"), "{debug}");
+    }
+
+    fn url() -> Url {
+        Url::parse("http://example.com/").unwrap()
+    }
+
+    fn response(status: u16, location: Option<&str>) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: "HTTP/1.1".into(),
+            headers: location
+                .map(|l| vec![("Location".into(), l.into())])
+                .unwrap_or_default(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn redirect_points_to_its_location() {
+        let response = response(301, Some("http://example.com/new"));
+        let redirect = HttpRedirect::from_response(&url(), &response).unwrap();
+        assert_eq!(redirect.url.as_str(), "http://example.com/new");
+    }
+
+    #[test]
+    fn redirect_same_origin() {
+        let response = response(302, Some("http://example.com/other"));
+        let redirect = HttpRedirect::from_response(&url(), &response).unwrap();
+        assert!(redirect.same_origin);
+    }
+
+    #[test]
+    fn redirect_cross_origin_different_host() {
+        let response = response(302, Some("http://other.com/"));
+        let redirect = HttpRedirect::from_response(&url(), &response).unwrap();
+        assert!(!redirect.same_origin);
+    }
+
+    #[test]
+    fn redirect_cross_origin_different_scheme() {
+        let response = response(302, Some("https://example.com/"));
+        let redirect = HttpRedirect::from_response(&url(), &response).unwrap();
+        assert!(!redirect.same_origin);
+    }
+
+    #[test]
+    fn redirect_without_location_is_none() {
+        let response = response(301, None);
+        assert!(HttpRedirect::from_response(&url(), &response).is_none());
+    }
+
+    /// Only 301, 302, 303, 307 and 308 redirect: a 300, 304 or 305 carrying
+    /// a location does not.
+    #[test]
+    fn redirect_only_from_redirect_statuses() {
+        for status in [300, 301, 302, 303, 304, 305, 306, 307, 308] {
+            let response = response(status, Some("/x"));
+            let redirect = HttpRedirect::from_response(&url(), &response);
+            let expected = matches!(status, 301 | 302 | 303 | 307 | 308);
+            assert_eq!(redirect.is_some(), expected, "status {status}");
+        }
+    }
+}

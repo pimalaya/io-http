@@ -34,33 +34,6 @@ fn test(response: &'static [u8]) -> Sent {
     test_once(request, HttpSendOptions::default(), response)
 }
 
-/// The redirect `sent` points to, with its response.
-fn redirect(sent: Sent) -> Option<(HttpRedirect, HttpSendOutput)> {
-    let out = sent.ok()?;
-    let redirect = HttpRedirect::from_response(&url(), &out.response)?;
-    Some((redirect, out))
-}
-
-#[test]
-fn http10_200_ok() {
-    let response = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-
-    match test(response) {
-        Ok(out) => assert_eq!(*out.response.status, 200),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn http10_version() {
-    let response = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
-
-    match test(response) {
-        Ok(out) => assert_eq!(out.response.version, "HTTP/1.0"),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
 #[test]
 fn body_content_length() {
     let response = b"HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\nhello world";
@@ -73,10 +46,18 @@ fn body_content_length() {
 
 #[test]
 fn body_read_to_eof() {
-    let response = b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world";
+    let reads: [&[u8]; 2] = [
+        b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello ",
+        b"world",
+    ];
+    let request = new_request();
+    let send = http10_send(IO, HANDLE, &request, HttpSendOptions::default());
 
-    match test(response) {
-        Ok(out) => assert_eq!(out.response.body, b"hello world"),
+    match exchange(send, &reads).output {
+        Ok(out) => {
+            assert_eq!(out.response.body, b"hello world");
+            assert!(!out.keep_alive);
+        }
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -123,56 +104,6 @@ fn keep_alive_true_on_connection_keep_alive() {
 
     match test(response) {
         Ok(out) => assert!(out.keep_alive),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_301_emits_redirect_yield() {
-    let response =
-        b"HTTP/1.0 301 Moved Permanently\r\nLocation: http://example.com/new\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, out)) => {
-            assert_eq!(redirect.url.as_str(), "http://example.com/new");
-            assert_eq!(*out.response.status, 301);
-        }
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_same_origin() {
-    let response =
-        b"HTTP/1.0 302 Found\r\nLocation: http://example.com/other\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, _)) => assert!(redirect.same_origin),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_cross_origin_different_host() {
-    let response =
-        b"HTTP/1.0 302 Found\r\nLocation: http://other.com/\r\nContent-Length: 0\r\n\r\n";
-
-    match redirect(test(response)) {
-        Some((redirect, _)) => assert!(!redirect.same_origin),
-        other => panic!("unexpected result: {other:?}"),
-    }
-}
-
-#[test]
-fn redirect_without_location_falls_through_to_ok() {
-    let response = b"HTTP/1.0 301 Moved Permanently\r\nContent-Length: 0\r\n\r\n";
-    let sent = test(response);
-
-    match sent {
-        Ok(ref out) => {
-            assert_eq!(*out.response.status, 301);
-            assert!(HttpRedirect::from_response(&url(), &out.response).is_none());
-        }
         other => panic!("unexpected result: {other:?}"),
     }
 }
@@ -378,21 +309,6 @@ mod send {
         assert_eq!(*out.response.status, 200);
         assert_eq!(out.response.body, b"hello");
         assert!(!out.keep_alive);
-    }
-
-    #[test]
-    fn body_eof_completes() {
-        let out = send(&[b"HTTP/1.0 200 OK\r\n\r\nhello ", b"world"])
-            .output
-            .unwrap();
-        assert_eq!(out.response.body, b"hello world");
-        assert!(!out.keep_alive);
-    }
-
-    #[test]
-    fn keep_alive_when_server_says_so() {
-        let reply = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
-        assert!(send(&[reply]).output.unwrap().keep_alive);
     }
 
     #[test]

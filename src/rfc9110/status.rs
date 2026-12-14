@@ -34,3 +34,26 @@ impl Deref for HttpStatusCode {
         &self.0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::rfc9110::status::*;
+
+    #[test]
+    fn success_range() {
+        assert!(HttpStatusCode(200).is_success());
+        assert!(HttpStatusCode(204).is_success());
+        assert!(HttpStatusCode(299).is_success());
+        assert!(!HttpStatusCode(199).is_success());
+        assert!(!HttpStatusCode(300).is_success());
+    }
+
+    #[test]
+    fn redirection_range() {
+        assert!(HttpStatusCode(300).is_redirection());
+        assert!(HttpStatusCode(301).is_redirection());
+        assert!(HttpStatusCode(399).is_redirection());
+        assert!(!HttpStatusCode(299).is_redirection());
+        assert!(!HttpStatusCode(400).is_redirection());
+    }
+}

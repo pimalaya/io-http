@@ -1,10 +1,10 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! Hosts running coroutines over io-net's network vocabulary with no
-//! socket: [`script`] checks each request against the next step,
-//! [`exchange`] takes every write and hands canned reads in order, and
-//! [`net`] is a net module checking steps the same way for test
-//! catalogues.
+//! The crate's one hand driver: it resumes a coroutine over io-net's
+//! network vocabulary and answers each request in process, with no socket,
+//! peer or stand-in module. [`script`] checks each request against the
+//! next step, and [`exchange`] takes every write and hands canned reads in
+//! order.
 //!
 //! Reads are copied from their source as they are, so that the host
 //! allocates nothing per read past its buffer's growth. By default the
@@ -12,8 +12,6 @@
 //! runs over one that never grows, as a real host's.
 
 #![allow(dead_code)]
-
-pub mod net;
 
 use core::{future::Future, pin::pin, time::Duration};
 
@@ -385,7 +383,7 @@ fn host<F: Future>(
     }
 }
 
-fn describe(ask: &NetYield) -> String {
+pub fn describe(ask: &NetYield) -> String {
     match ask {
         NetYield::Write(params) => format!("Write({})", show(&params.bytes)),
         NetYield::Read(_) => String::from("Read"),
@@ -400,6 +398,6 @@ fn describe(ask: &NetYield) -> String {
     }
 }
 
-fn show(bytes: &[u8]) -> String {
+pub fn show(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }

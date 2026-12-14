@@ -10,9 +10,10 @@
 //! the connections from command to command.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_http::{client::HttpRun, layer::HttpLayer};
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!
@@ -32,6 +33,7 @@ pub mod sse;
 
 use alloc::{string::String, vec};
 
+use io_free::{io::Io, run_traits};
 use io_net::{NetAsk, NetIo};
 
 use crate::{
@@ -43,7 +45,7 @@ use crate::{
     sse::frame::SseFrame,
 };
 
-io_free::run_traits! {
+run_traits! {
     /// The HTTP commands, run blocking on a catalogue.
     ///
     /// A command lent a layer sends on the connection of its origin, kept
@@ -92,27 +94,7 @@ io_free::run_traits! {
     /// own, opened with their profile and closed once the response is read,
     /// and receives its response, the body bounded by `params`.
     fn http10_send(params: HttpSendParams) -> Result<HttpResponse, HttpClientError> {
-        async move {
-            let HttpSendParams {
-                request,
-                profile,
-                max_body_len,
-            } = params;
-
-            let alpn = vec![String::from("http/1.0")];
-            let endpoint = http_endpoint(&request.url, alpn)?;
-            let handle = io.connect(endpoint, profile).await;
-            let handle = handle.map_err(HttpSendError::Connect)?;
-
-            let opts = HttpSendOptions {
-                max_body_len,
-                ..HttpSendOptions::default()
-            };
-
-            let sent = http10_send(io, handle, &request, opts).await;
-            let _ = io.close(handle).await;
-            Ok(sent?.response)
-        }
+        http10_exchange(io, params)
     }
 
     /// Opens a server-sent event stream for `request`, its body unbounded:
@@ -146,5 +128,153 @@ io_free::run_traits! {
     /// long.
     fn http_connections_close(layer: &mut HttpLayer) -> Result<(), HttpSendError> {
         layer.close(io)
+    }
+}
+
+/// Sends the request of `params` as HTTP/1.0 on a connection of its own,
+/// opened with their profile and closed once the response is read, and
+/// receives its response, the body bounded by `params`.
+async fn http10_exchange<V: NetIo>(
+    io: Io<V>,
+    params: HttpSendParams,
+) -> Result<HttpResponse, HttpClientError> {
+    let HttpSendParams {
+        request,
+        profile,
+        max_body_len,
+    } = params;
+
+    let alpn = vec![String::from("http/1.0")];
+    let endpoint = http_endpoint(&request.url, alpn)?;
+    let handle = io.connect(endpoint, profile).await;
+    let handle = handle.map_err(HttpSendError::Connect)?;
+
+    let opts = HttpSendOptions {
+        max_body_len,
+        ..HttpSendOptions::default()
+    };
+
+    let sent = http10_send(io, handle, &request, opts).await;
+    let _ = io.close(handle).await;
+    Ok(sent?.response)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+
+    use alloc::{string::String, vec::Vec};
+
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_net::{
+        Net, NetAnswer, NetOutput, NetYield,
+        connect::{NetConnectTo, NetEndpoint, NetProfile},
+    };
+    use url::Url;
+
+    use crate::{
+        client::{error::HttpClientError, http10_exchange},
+        coroutine::{HttpSendError, HttpSendParams},
+        rfc9110::{request::HttpRequest, response::HttpResponse},
+    };
+
+    /// What the host saw of a run of [`http10_exchange`].
+    #[derive(Debug, Default)]
+    struct Seen {
+        connects: Vec<NetConnectTo>,
+        written: Vec<u8>,
+        closed: Vec<Handle>,
+    }
+
+    /// Runs [`http10_exchange`] for `params` by hand: each connect answered
+    /// with `Handle(1)`, each write taken, the first read with `response`.
+    fn exchange(
+        params: HttpSendParams,
+        response: &[u8],
+    ) -> (Result<HttpResponse, HttpClientError>, Seen) {
+        let coroutine = pin!(http10_exchange(Io::<Net>::new(), params));
+        let mut buffers = ReadBuffers::new(4096, 4096);
+        let mut pump = Pump::<Net, _, _>::new(coroutine, &mut buffers);
+        let mut seen = Seen::default();
+        let mut reads = [response].into_iter();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => match request {
+                    NetYield::Connect(connect) => {
+                        seen.connects.push(connect);
+                        answer.reply(NetOutput::Connect(Ok(Handle(1))));
+                    }
+                    NetYield::Write(params) => {
+                        seen.written.extend_from_slice(&params.bytes);
+                        answer.reply(NetOutput::Write(Ok(())));
+                    }
+                    NetYield::Read(params) => {
+                        let mut answer = answer;
+                        let bytes = reads.next().expect("read once only");
+                        let spare = answer.spare(params.handle).unwrap();
+                        spare[..bytes.len()].copy_from_slice(bytes);
+                        answer.filled(params.handle, bytes.len());
+                    }
+                    NetYield::Close(handle) => {
+                        seen.closed.push(handle);
+                        answer.reply(NetOutput::Close(Ok(())));
+                    }
+                    _ => panic!("unexpected request"),
+                },
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        (output, seen)
+    }
+
+    fn params(url: &str) -> HttpSendParams {
+        HttpSendParams::new(HttpRequest::get(Url::parse(url).unwrap()))
+    }
+
+    /// HTTP/1.0 opens a connection of its own with the profile of its params
+    /// and closes it after the response, kept alive or not.
+    #[test]
+    fn http10_exchange_opens_and_closes_a_connection_of_its_own() {
+        let mut params = params("http://example.com/");
+        params.profile = NetProfile(1);
+        let response = b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok";
+
+        let (output, seen) = exchange(params, response);
+
+        assert_eq!(output.unwrap().body, b"ok");
+        assert_eq!(
+            seen.connects,
+            [NetConnectTo {
+                endpoint: NetEndpoint::Tcp {
+                    host: String::from("example.com"),
+                    port: 80,
+                },
+                profile: NetProfile(1),
+            }]
+        );
+        assert_eq!(seen.written, b"GET / HTTP/1.0\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(seen.closed, [Handle(1)]);
+    }
+
+    /// HTTP/1.0 refuses a scheme other than `http` and `https` before any
+    /// connection, its exchange error wrapped in the client error.
+    #[test]
+    fn http10_exchange_refuses_another_scheme_before_connecting() {
+        let (output, seen) = exchange(params("ftp://example.com/"), b"");
+
+        match output {
+            Err(HttpClientError::Send(HttpSendError::UrlUnsupportedScheme(scheme))) => {
+                assert_eq!(scheme, "ftp")
+            }
+            other => panic!("expected UrlUnsupportedScheme, got {other:?}"),
+        }
+
+        assert!(seen.connects.is_empty());
     }
 }

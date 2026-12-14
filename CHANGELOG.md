@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Moved `rfc9112::read_headers` from the `client` feature to the new `connect` one, which `client` implies.
 - **BREAKING**: Moved onto io-net, io-free holding no request since its split of 2026-12-13: the coroutines ask io-net's network requests, whose types come from `io_net` instead of `io_free::net` (`io_net::NetError`, `io_net::NetIo`, `io_net::connect::NetProfile` in the public signatures), `Handle` from `io_free::buffer`. The HTTP requests (`HttpSend`, `HttpStreamOpen`, `HttpStreamRead`, `HttpStreamClose`) implement `io_free::vocab::Fallible` with `NetError` as their error in place of `NetFallible`, so a host fails them with `answer.fail::<HttpSend>(err)` as before. The `connect` feature pulls io-net beside io-free.
+- The tests run on two levels (GUIDELINES tests-002): the pure tests and the layer's failure policies, now pure decisions, as unit tests in src/, the coroutines driven by hand in tests/; no behaviour changed.
 
 ### Added
 

@@ -13,15 +13,11 @@ mod scripted;
 
 use core::{error::Error, iter};
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use io_free::io::Io;
-use io_http::{
-    rfc7617::basic::HttpAuthBasic,
-    rfc9112::{connect::*, read_headers::Http11HeadersReadError},
-};
+use io_http::rfc9112::{connect::*, read_headers::Http11HeadersReadError};
 use io_net::{Net, NetError};
-use secrecy::SecretString;
 
 use crate::scripted::{HANDLE, Step::*, run, script};
 
@@ -34,44 +30,6 @@ const MAX_HEAD_SIZE: usize = 64 * 1024;
 
 /// The blank line ending a response head.
 const HEAD_END: &[u8] = b"\r\n\r\n";
-
-fn basic(username: &str, password: &str) -> HttpAuthBasic {
-    HttpAuthBasic::new(username, SecretString::from(password)).unwrap()
-}
-
-#[test]
-fn request_authority_form_no_auth() {
-    let steps = [
-        Write(b"CONNECT imap.example.com:993 HTTP/1.1\r\nHost: imap.example.com:993\r\n\r\n"),
-        Read(b"HTTP/1.1 200 Connection established\r\n\r\n"),
-    ];
-
-    let connect = http11_connect(IO, HANDLE, "imap.example.com", 993, None);
-    script(connect, &steps).output.unwrap();
-}
-
-#[test]
-fn request_includes_basic_auth() {
-    let credentials = basic("user", "pass");
-    let steps = [
-        Write(
-            b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
-        ),
-        Read(b"HTTP/1.1 200 OK\r\n\r\n"),
-    ];
-
-    let connect = http11_connect(IO, HANDLE, "h", 1, Some(&credentials));
-    script(connect, &steps).output.unwrap();
-
-    let credentials = basic("a", "b1");
-    let steps = [
-        Write(b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic YTpiMQ==\r\n\r\n"),
-        Read(b"HTTP/1.1 200 OK\r\n\r\n"),
-    ];
-
-    let connect = http11_connect(IO, HANDLE, "h", 1, Some(&credentials));
-    script(connect, &steps).output.unwrap();
-}
 
 #[test]
 fn established_on_2xx() {
@@ -176,61 +134,6 @@ fn status_line_outside_the_grammar_is_malformed() {
             "head: {:?}, got {err:?}",
             String::from_utf8_lossy(head)
         );
-    }
-}
-
-/// RFC 7617 lets the user-id be empty: the pair is then `:password`.
-#[test]
-fn empty_username_is_sent() {
-    let credentials = basic("", "pass");
-    let steps = [
-        Write(b"CONNECT h:1 HTTP/1.1\r\nHost: h:1\r\nProxy-Authorization: Basic OnBhc3M=\r\n\r\n"),
-        Read(b"HTTP/1.1 200 OK\r\n\r\n"),
-    ];
-
-    let connect = http11_connect(IO, HANDLE, "h", 1, Some(&credentials));
-    script(connect, &steps).output.unwrap();
-}
-
-#[test]
-fn ipv6_host_is_bracketed() {
-    for host in ["2001:db8::1", "[2001:db8::1]"] {
-        let steps = [
-            Write(b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"),
-            Read(b"HTTP/1.1 200 OK\r\n\r\n"),
-        ];
-
-        script(http11_connect(IO, HANDLE, host, 443, None), &steps)
-            .output
-            .unwrap();
-    }
-}
-
-#[test]
-fn host_outside_the_grammar_is_rejected() {
-    let hosts = [
-        "h:1 HTTP/1.1\r\nX-Injected: 1\r\n\r\n",
-        "",
-        "a b",
-        "a\tb",
-        "a/b",
-        "user@h",
-        "h:1",
-        "[::1",
-        "[h]",
-        "a%2",
-        "h\u{e9}",
-    ];
-
-    for host in hosts {
-        let run = script(http11_connect(IO, HANDLE, host, 1, None), &[]);
-        let err = run.output.unwrap_err();
-
-        assert!(
-            matches!(err, Http11ConnectError::InvalidHost),
-            "host: {host:?}, got {err:?}"
-        );
-        assert!(run.written.is_empty(), "host: {host:?}");
     }
 }
 
@@ -381,16 +284,4 @@ fn failed_write_returns_net_error() {
         matches!(err, Http11ConnectError::Net(NetError::Interrupted)),
         "got {err:?}"
     );
-}
-
-/// An error says its own level, its cause left to its source.
-#[test]
-fn error_message_says_its_level_once() {
-    let err = Http11ConnectError::Head(Http11HeadersReadError::Eof);
-
-    assert_eq!(
-        err.to_string(),
-        "HTTP CONNECT failed: invalid response head"
-    );
-    assert!(err.source().is_some());
 }

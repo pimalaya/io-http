@@ -148,3 +148,125 @@ fn is_token(s: &str) -> bool {
     let is_tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     !s.is_empty() && s.bytes().all(is_tchar)
 }
+
+#[cfg(all(test, feature = "url"))]
+mod tests {
+    use alloc::format;
+
+    use url::Url;
+
+    use crate::rfc9110::request::*;
+
+    #[test]
+    fn get_method_and_empty_body() {
+        let url = Url::parse("http://example.com/path").unwrap();
+        let req = HttpRequest::get(url);
+        assert_eq!(req.method, "GET");
+        assert!(req.body.is_empty());
+        assert!(req.headers.is_empty());
+    }
+
+    #[test]
+    fn header_appended() {
+        let url = Url::parse("http://example.com/").unwrap();
+        let req = HttpRequest::get(url)
+            .header("Host", "example.com")
+            .header("Accept", "text/html");
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.headers[0], ("Host".into(), "example.com".into()));
+        assert_eq!(req.headers[1], ("Accept".into(), "text/html".into()));
+    }
+
+    #[test]
+    fn body_replaces() {
+        let url = Url::parse("http://example.com/").unwrap();
+        let req = HttpRequest::get(url).body(b"hello".to_vec());
+        assert_eq!(req.body, b"hello");
+    }
+
+    #[test]
+    fn debug_redacts_sensitive_headers() {
+        let url = Url::parse("http://example.com/").unwrap();
+        let req = HttpRequest::get(url)
+            .header("Host", "example.com")
+            .header("Authorization", "Bearer secret-token")
+            .header("Cookie", "session=abc123");
+        let debug = format!("{req:?}");
+        assert!(debug.contains("[REDACTED]"), "expected redaction marker");
+        assert!(
+            !debug.contains("secret-token"),
+            "token must not appear in debug"
+        );
+        assert!(
+            !debug.contains("abc123"),
+            "cookie value must not appear in debug"
+        );
+        assert!(
+            debug.contains("example.com"),
+            "non-sensitive header value must appear"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_url_userinfo_and_query_values() {
+        let url = "https://user:pw@example.com:8443/a/b?token=abc123&page=2&bare#frag";
+        let req = HttpRequest::get(Url::parse(url).unwrap());
+        let debug = format!("{req:?}");
+
+        let url = "https://[REDACTED]@example.com:8443/a/b\
+                   ?token=[REDACTED]&page=[REDACTED]&[REDACTED]";
+        assert!(debug.contains(&format!("url: \"{url}\",")), "got {debug}");
+    }
+
+    #[test]
+    fn debug_keeps_url_without_secrets() {
+        let req = HttpRequest::get(Url::parse("http://example.com/a/b").unwrap());
+        let debug = format!("{req:?}");
+
+        assert!(
+            debug.contains("url: \"http://example.com/a/b\","),
+            "got {debug}"
+        );
+    }
+
+    fn with(method: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        let mut request = HttpRequest::get(Url::parse("http://example.com/").unwrap());
+        request.method = method.into();
+
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+
+        request
+    }
+
+    #[test]
+    fn validate_refuses_a_header_name_not_token() {
+        for name in ["", "X A", "X-A:", "X-A\r\nX-Injected", "X-\u{e9}"] {
+            match with("GET", &[(name, "1")]).validate() {
+                Err(HttpRequestError::InvalidHeaderName(got)) => assert_eq!(got, name),
+                other => panic!("expected InvalidHeaderName for {name:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_method_not_token() {
+        for method in ["", "GET /x HTTP/1.1\r\nX-Injected: 2\r\n\r\nGET", "G ET"] {
+            match with(method, &[]).validate() {
+                Err(HttpRequestError::InvalidMethod(got)) => assert_eq!(got, method),
+                other => panic!("expected InvalidMethod for {method:?}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_request_transfer_encoding() {
+        let request = with("POST", &[("Transfer-Encoding", "chunked")]);
+
+        match request.validate() {
+            Err(HttpRequestError::UnsupportedTransferEncoding) => {}
+            other => panic!("expected UnsupportedTransferEncoding, got: {other:?}"),
+        }
+    }
+}

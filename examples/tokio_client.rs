@@ -15,6 +15,7 @@
 
 use std::{env, error::Error};
 
+use io_free::app_async;
 use io_http::{
     client::HttpRunAsync,
     layer::HttpLayer,
@@ -26,7 +27,7 @@ use url::Url;
 /// How many redirects the caller is willing to follow.
 const MAX_REDIRECTS: usize = 8;
 
-io_free::app_async! {
+app_async! {
     net: crate::net;
 }
 

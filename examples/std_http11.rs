@@ -13,11 +13,12 @@
 
 use std::env;
 
+use io_free::app;
 use io_http::{client::HttpRun, layer::HttpLayer, rfc9110::request::HttpRequest};
 use log::info;
 use url::Url;
 
-io_free::app! {
+app! {
     net: crate::net;
 }
 
